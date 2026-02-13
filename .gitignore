@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Data and Models
+data/raw/
+data/processed/
+*.h5ad
+*.vcc
+checkpoints/
+results/
+*.pt
+*.pth
+*.pkl
+*.npy
+
+# IDEs
+.vscode/
+.idea/
+.DS_Store
+
+# Virtual Cell Specific
+submission.h5ad
+submission.vcc
+test_upgrades.py

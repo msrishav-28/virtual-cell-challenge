@@ -1,0 +1,43 @@
+# Core ML
+torch>=2.0.0
+torchvision
+torchaudio
+numpy>=1.24.0
+pandas>=2.0.0
+scikit-learn
+scipy
+tqdm
+wandb
+optuna  # Hyperparameter optimization (9.1 README)
+
+# scRNA-seq Analysis
+scanpy>=1.9.0
+anndata>=0.9.0
+matplotlib
+seaborn
+jupyter
+jupyterlab
+
+# Graph Neural Networks (Hybrid Strategy)
+torch-geometric
+pyg_lib
+torch_scatter
+torch_sparse
+torch_cluster
+torch_spline_conv
+
+# Virtual Cell Challenge Specific
+cell-eval  # Official evaluation metrics
+
+# Foundation Models (BioMap Strategy)
+scgpt  # Potential pip package, or install from git
+geneformer
+transformers
+datasets
+accelerate  # For efficient training of large models
+
+# Utilities
+bioservices  # For KEGG pathway access (6.2 README)
+mygene       # For GO term mapping (6.1 README)
+gseapy       # Pathway enrichment
+goatools     # GO analysis
