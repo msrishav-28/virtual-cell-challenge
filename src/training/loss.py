@@ -106,31 +106,40 @@ class TripletPerturbationLoss(nn.Module):
         self_mask = torch.eye(batch_size, dtype=torch.bool, device=device)
         pos_mask = same_mask & ~self_mask  # Same pert, different sample
         
-        triplet_loss = torch.tensor(0.0, device=device, requires_grad=True)
-        n_valid = 0
+        # Hard positive: max distance among same-perturbation pairs
+        pos_dists = dist_matrix * pos_mask.float()
+        hardest_pos = pos_dists.max(dim=1).values  # (B,)
         
-        for i in range(batch_size):
-            pos_indices = pos_mask[i].nonzero(as_tuple=True)[0]
-            neg_indices = diff_mask[i].nonzero(as_tuple=True)[0]
-            
-            if len(pos_indices) == 0 or len(neg_indices) == 0:
-                continue
-            
-            # Hardest positive (farthest same-perturbation sample)
-            pos_dist = dist_matrix[i, pos_indices].max()
-            
-            # Hardest negative (closest different-perturbation sample)
-            neg_dist = dist_matrix[i, neg_indices].min()
-            
-            # Triplet: max(pos_dist - neg_dist + margin, 0)
-            loss_i = F.relu(pos_dist - neg_dist + self.margin)
-            triplet_loss = triplet_loss + loss_i
-            n_valid += 1
+        # Semi-hard negative mining: negatives farther than positive but
+        # within margin. Falls back to hard negative if no semi-hard exists.
+        neg_dists_raw = dist_matrix.clone()
+        neg_dists_raw[~diff_mask] = float('inf')  # mask same-pert pairs
         
-        if n_valid > 0:
-            triplet_loss = triplet_loss / n_valid
+        # Semi-hard: farther than positive, closer than positive + margin
+        pos_expanded = hardest_pos.unsqueeze(1)  # (B, 1)
+        semi_hard_mask = diff_mask & (dist_matrix > pos_expanded) & \
+                         (dist_matrix < pos_expanded + self.margin)
         
-        return triplet_loss
+        # Use semi-hard if available, else fall back to hardest negative
+        semi_hard_dists = dist_matrix.clone()
+        semi_hard_dists[~semi_hard_mask] = float('inf')
+        semi_hard_min = semi_hard_dists.min(dim=1).values  # (B,)
+        
+        hard_neg_min = neg_dists_raw.min(dim=1).values  # (B,)
+        
+        has_semi_hard = semi_hard_mask.any(dim=1)  # (B,)
+        hardest_neg = torch.where(has_semi_hard, semi_hard_min, hard_neg_min)
+        
+        # Only compute loss for samples that have at least one positive
+        has_positive = pos_mask.any(dim=1)  # (B,)
+        
+        triplet_loss_per_sample = F.relu(
+            hardest_pos - hardest_neg + self.margin
+        )
+        
+        n_valid = has_positive.float().sum().clamp(min=1)
+        loss = (triplet_loss_per_sample * has_positive.float()).sum() / n_valid
+        return loss
 
 
 class DifferentialExpressionLoss(nn.Module):
@@ -154,6 +163,39 @@ class DifferentialExpressionLoss(nn.Module):
         return loss
 
 
+class WMSELoss(nn.Module):
+    """
+    Weighted Mean Squared Error loss (from ICML 2025).
+
+    Weights each gene by the variance of its true delta across the batch
+    so that genes with large perturbation effects dominate the gradient.
+    This prevents mode-collapse to zero-delta predictions.
+
+    w_g = Var(Δ_g) / mean(Var(Δ_g))
+    WMSE = mean_g [ w_g * mean_batch (pred_Δ_g - true_Δ_g)² ]
+    """
+
+    def __init__(self, eps: float = 1e-8):
+        super().__init__()
+        self.eps = eps
+
+    def forward(self, pred_delta: torch.Tensor, true_delta: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            pred_delta: (B, G) predicted expression deltas
+            true_delta: (B, G) true expression deltas
+        """
+        # Per-gene variance of true delta across the batch
+        gene_var = true_delta.var(dim=0)  # (G,)
+        # Normalize so weights average to 1
+        mean_var = gene_var.mean().clamp(min=self.eps)
+        weights = gene_var / mean_var  # (G,)
+
+        sq_err = (pred_delta - true_delta) ** 2  # (B, G)
+        weighted_sq_err = weights.unsqueeze(0) * sq_err  # (B, G)
+        return weighted_sq_err.mean()
+
+
 class CompositeLoss(nn.Module):
     """
     Combined loss for VCC optimizing all three metrics simultaneously.
@@ -174,6 +216,7 @@ class CompositeLoss(nn.Module):
     
     def __init__(self, alpha: float = 1.0, beta: float = 0.1, gamma: float = 0.05,
                  discrimination_type: str = 'contrastive',
+                 reconstruction_type: str = 'mae',
                  temperature: float = 0.1, triplet_margin: float = 1.0,
                  top_k_de: int = 50):
         super().__init__()
@@ -181,9 +224,11 @@ class CompositeLoss(nn.Module):
         self.beta = beta
         self.gamma = gamma
         self.discrimination_type = discrimination_type
+        self.reconstruction_type = reconstruction_type
         
         self.mse = nn.MSELoss()
         self.mae = nn.L1Loss()
+        self.wmse = WMSELoss()
         
         if discrimination_type == 'triplet':
             self.discrimination = TripletPerturbationLoss(margin=triplet_margin)
@@ -211,10 +256,15 @@ class CompositeLoss(nn.Module):
         """
         losses = {}
         
-        # 1. Reconstruction: L1 (MAE) + L2 (MSE) combined
+        # 1. Reconstruction loss
         mae_loss = self.mae(pred_expr, true_expr)
         mse_loss = self.mse(pred_expr, true_expr)
-        rec_loss = 0.5 * mae_loss + 0.5 * mse_loss
+
+        if self.reconstruction_type == 'wmse' and pred_delta is not None and true_delta is not None:
+            rec_loss = self.wmse(pred_delta, true_delta)
+            losses['wmse'] = rec_loss.item()
+        else:
+            rec_loss = 0.5 * mae_loss + 0.5 * mse_loss
         losses['reconstruction'] = rec_loss.item()
         losses['mae'] = mae_loss.item()
         total = self.alpha * rec_loss

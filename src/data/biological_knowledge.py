@@ -219,12 +219,107 @@ def build_perturbation_target_edges(gene_names: List[str],
     return edges, weights
 
 
+def build_causal_edges(expression_matrix: np.ndarray,
+                       perturbation_labels: np.ndarray,
+                       gene_names: List[str],
+                       control_label: str = 'CONTROL',
+                       p_threshold: float = 0.05,
+                       lfc_threshold: float = 0.5,
+                       top_k_targets: int = 20) -> Tuple[List[Tuple[int, int]], List[float]]:
+    """
+    RENGE-style causal edge inference from CRISPRi perturbation data.
+
+    When gene A is knocked down (CRISPRi) and gene B changes significantly
+    compared to control, that is direct evidence of a **directed causal edge**
+    A → B.  This is fundamentally different from co-expression (correlation).
+
+    For each perturbation targeting gene P:
+        1. Compute Wilcoxon rank-sum test for every gene G: perturbed vs control
+        2. Compute log2 fold-change for every gene G
+        3. If p < threshold AND |log2FC| > lfc_threshold → edge P → G
+
+    Edge weight = |log2FC| (stronger effect = stronger edge).
+
+    Args:
+        expression_matrix: (n_cells, n_genes) full expression matrix
+        perturbation_labels: (n_cells,) perturbation name per cell
+        gene_names: list of gene names matching columns of expression_matrix
+        control_label: label for control cells
+        p_threshold: significance threshold
+        lfc_threshold: log2 fold-change threshold
+        top_k_targets: max downstream targets per perturbation
+
+    Returns:
+        edges: list of (src_idx, dst_idx) directed edges
+        weights: list of edge weights (|log2FC|)
+    """
+    from scipy import stats
+
+    gene_to_idx = {g.upper(): i for i, g in enumerate(gene_names)}
+    control_mask = perturbation_labels == control_label
+    ctrl_expr = expression_matrix[control_mask]
+
+    if ctrl_expr.shape[0] < 5:
+        print("[CausalEdges] Too few control cells, skipping")
+        return [], []
+
+    ctrl_mean = ctrl_expr.mean(axis=0)
+    n_genes = len(gene_names)
+    edges = []
+    weights = []
+
+    unique_perts = [p for p in np.unique(perturbation_labels) if p != control_label]
+    print(f"[CausalEdges] Inferring causal edges from {len(unique_perts)} perturbations...")
+
+    for pert_name in unique_perts:
+        # Find the source gene node for this perturbation
+        src_idx = gene_to_idx.get(pert_name.upper())
+        if src_idx is None:
+            continue  # perturbation target not in gene list
+
+        pert_mask = perturbation_labels == pert_name
+        pert_expr = expression_matrix[pert_mask]
+        if pert_expr.shape[0] < 3:
+            continue
+
+        pert_mean = pert_expr.mean(axis=0)
+
+        # Score every gene as a potential downstream target
+        gene_scores = []
+        for g in range(n_genes):
+            if g == src_idx:
+                continue
+            pert_g = pert_expr[:, g]
+            ctrl_g = ctrl_expr[:, g]
+            if len(np.unique(pert_g)) <= 1 and len(np.unique(ctrl_g)) <= 1:
+                continue
+
+            _, pval = stats.ranksums(pert_g, ctrl_g)
+            lfc_ln = pert_mean[g] - ctrl_mean[g]
+            lfc_log2 = lfc_ln / np.log(2)
+
+            if pval < p_threshold and abs(lfc_log2) > lfc_threshold:
+                gene_scores.append((g, abs(lfc_log2), pval))
+
+        # Keep top-K strongest targets
+        gene_scores.sort(key=lambda x: -x[1])
+        for g, score, _ in gene_scores[:top_k_targets]:
+            edges.append((src_idx, g))
+            weights.append(float(score))
+
+    print(f"[CausalEdges] Inferred {len(edges)} directed causal edges "
+          f"(p<{p_threshold}, |log2FC|>{lfc_threshold}, top-{top_k_targets}/pert)")
+    return edges, weights
+
+
 def build_grn_edges(gene_names: List[str],
                     sources: List[str] = None,
                     expression_matrix: Optional[np.ndarray] = None,
                     string_file: Optional[str] = None,
                     kegg_file: Optional[str] = None,
                     perturbation_targets: Optional[Dict[str, List[str]]] = None,
+                    perturbation_labels: Optional[np.ndarray] = None,
+                    control_label: str = 'CONTROL',
                     coexpression_top_k: int = 10,
                     string_threshold: int = 700,
                     max_edges: int = 50000) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -234,11 +329,14 @@ def build_grn_edges(gene_names: List[str],
     Args:
         gene_names: Gene names matching model's gene order
         sources: List of sources to use. Default: ["coexpression", "random_regulatory"]
-                 Options: "string", "kegg", "coexpression", "perturbation_targets", "random_regulatory"
-        expression_matrix: (n_cells, n_genes) for co-expression
+                 Options: \"string\", \"kegg\", \"coexpression\", \"causal\",
+                          \"perturbation_targets\", \"random_regulatory\"
+        expression_matrix: (n_cells, n_genes) for co-expression or causal inference
         string_file: Path to STRING TSV
         kegg_file: Path to KEGG JSON
         perturbation_targets: {pert: [target_genes]}
+        perturbation_labels: (n_cells,) perturbation name per cell — required for \"causal\"
+        control_label: label for control cells in perturbation_labels
         max_edges: Maximum number of edges to keep
         
     Returns:
@@ -267,6 +365,15 @@ def build_grn_edges(gene_names: List[str],
                 continue
         elif source == "perturbation_targets":
             e, w = build_perturbation_target_edges(gene_names, perturbation_targets)
+        elif source == "causal":
+            if expression_matrix is not None and perturbation_labels is not None:
+                e, w = build_causal_edges(
+                    expression_matrix, perturbation_labels,
+                    gene_names, control_label=control_label
+                )
+            else:
+                print("[Causal] Requires expression_matrix and perturbation_labels, skipping")
+                continue
         elif source == "random_regulatory":
             # Generate plausible random regulatory edges for testing
             e, w = _generate_random_regulatory(n_genes)
@@ -471,12 +578,12 @@ class BiologicalFeatureExtractor:
         self.features['mean_expression'] = ctrl.mean(axis=0).astype(np.float32)
         self.features['var_expression'] = ctrl.var(axis=0).astype(np.float32)
         
-        # Mean fold change (perturbed vs control)
+        # Log fold change (signed, in log1p space: subtraction = log ratio)
         ctrl_mean = ctrl.mean(axis=0)
         pert_mean = pert.mean(axis=0) if pert.shape[0] > 0 else ctrl_mean
-        fc = np.abs(pert_mean - ctrl_mean)
-        max_fc = max(fc.max(), 1e-8)
-        self.features['mean_fold_change'] = (fc / max_fc).astype(np.float32)
+        lfc = pert_mean - ctrl_mean  # signed LFC in log space
+        self.features['lfc_signed'] = lfc.astype(np.float32)
+        self.features['lfc_abs'] = np.abs(lfc).astype(np.float32)
         
         # Coefficient of variation
         std = ctrl.std(axis=0)

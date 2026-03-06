@@ -10,10 +10,12 @@ Overall Score = mean of relative improvements over baseline for each metric.
 """
 
 import numpy as np
+from scipy import stats
 from sklearn.neighbors import NearestNeighbors
 from typing import Dict, Tuple, Optional
 import json
 import os
+import warnings
 
 
 def compute_mae(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -27,41 +29,119 @@ def compute_mae(y_true: np.ndarray, y_pred: np.ndarray) -> float:
     return float(np.mean(np.abs(y_true - y_pred)))
 
 
+def compute_wmse(y_true: np.ndarray, y_pred: np.ndarray,
+                 control: np.ndarray, eps: float = 1e-8) -> float:
+    """
+    Weighted MSE (ICML 2025). Weights genes by perturbation-induced variance
+    so that mode-collapse (predicting zero delta) is heavily penalized.
+
+    w_g = Var(delta_true_g) / mean(Var(delta_true_g))
+    WMSE = mean_g [ w_g * mean_cells (pred_delta_g - true_delta_g)^2 ]
+
+    Args:
+        y_true: (n_cells, n_genes) true perturbed expression
+        y_pred: (n_cells, n_genes) predicted perturbed expression
+        control: (n_control_cells, n_genes) control expression
+    """
+    ctrl_mean = control.mean(axis=0)  # (G,)
+    delta_true = y_true - ctrl_mean   # (N, G)
+    delta_pred = y_pred - ctrl_mean   # (N, G)
+
+    gene_var = delta_true.var(axis=0)             # (G,)
+    mean_var = gene_var.mean()
+    weights = gene_var / max(mean_var, eps)        # (G,)
+
+    sq_err = (delta_pred - delta_true) ** 2        # (N, G)
+    weighted_sq_err = weights[np.newaxis, :] * sq_err
+    return float(weighted_sq_err.mean())
+
+
+def compute_r2w_delta(y_true: np.ndarray, y_pred: np.ndarray,
+                      control: np.ndarray, eps: float = 1e-8) -> float:
+    """
+    Weighted R² on deltas — R²_w(Δ) from ICML 2025.
+
+    Measures how much perturbation-induced variance the model explains,
+    weighted so that highly affected genes dominate.
+
+    R²_w(Δ) = 1 - Σ_g w_g * Σ_i (Δ_pred - Δ_true)² /
+                  Σ_g w_g * Σ_i (Δ_true - mean(Δ_true))²
+
+    Returns a value in (-inf, 1]. Positive = better than mean prediction.
+    A model predicting zero delta scores near 0 (or negative).
+
+    Args:
+        y_true: (n_cells, n_genes)
+        y_pred: (n_cells, n_genes)
+        control: (n_control_cells, n_genes)
+    """
+    ctrl_mean = control.mean(axis=0)
+    delta_true = y_true - ctrl_mean
+    delta_pred = y_pred - ctrl_mean
+
+    gene_var = delta_true.var(axis=0)
+    mean_var = gene_var.mean()
+    weights = gene_var / max(mean_var, eps)       # (G,)
+
+    delta_true_mean = delta_true.mean(axis=0)     # (G,)
+
+    ss_res = (weights * ((delta_pred - delta_true) ** 2).sum(axis=0))  # (G,)
+    ss_tot = (weights * ((delta_true - delta_true_mean) ** 2).sum(axis=0))  # (G,)
+
+    total_ss_res = ss_res.sum()
+    total_ss_tot = ss_tot.sum()
+
+    if total_ss_tot < eps:
+        return 0.0
+    return float(1.0 - total_ss_res / total_ss_tot)
+
+
 def compute_des(y_true: np.ndarray, y_pred: np.ndarray,
                 control_true: np.ndarray, top_n: int = 50) -> float:
     """
-    Compute Differential Expression Score.
+    Compute Differential Expression Score using Wilcoxon rank-sum test.
     
-    Measures overlap of Top-K most differentially expressed genes between
-    true and predicted perturbation effects (vs control).
-    
-    Uses Jaccard index of the top-N gene sets.
+    DEGs are identified by: p-value < 0.05 AND |log2FC| > 0.5
+    DES = Jaccard index of DEG sets from true vs predicted.
     
     Args:
         y_true: (n_perturbed_cells, n_genes) — true perturbed expression
         y_pred: (n_perturbed_cells, n_genes) — predicted perturbed expression
         control_true: (n_control_cells, n_genes) — true control expression
-        top_n: Number of top DEGs to compare
+        top_n: Unused, kept for API compatibility
         
     Returns:
         Jaccard index [0, 1] — higher is better
     """
-    # Mean expression profiles
+    n_genes = y_true.shape[1]
     ctrl_mean = control_true.mean(axis=0)
-    true_pert_mean = y_true.mean(axis=0)
-    pred_pert_mean = y_pred.mean(axis=0)
     
-    # Log fold change (or simple difference for log-transformed data)
-    lfc_true = true_pert_mean - ctrl_mean
-    lfc_pred = pred_pert_mean - ctrl_mean
+    degs_true = []
+    degs_pred = []
     
-    # Top-N genes by absolute change
-    top_true_idx = set(np.argsort(np.abs(lfc_true))[-top_n:])
-    top_pred_idx = set(np.argsort(np.abs(lfc_pred))[-top_n:])
+    for g in range(n_genes):
+        ctrl_g = control_true[:, g]
+        
+        # True DEGs
+        pert_g = y_true[:, g]
+        lfc_true_ln = y_true.mean(axis=0)[g] - ctrl_mean[g]
+        lfc_true_log2 = lfc_true_ln / np.log(2)
+        if len(np.unique(pert_g)) > 1 and len(np.unique(ctrl_g)) > 1:
+            _, p_true = stats.ranksums(pert_g, ctrl_g)
+            if p_true < 0.05 and abs(lfc_true_log2) > 0.5:
+                degs_true.append(g)
+        
+        # Predicted DEGs
+        pred_g = y_pred[:, g]
+        lfc_pred_ln = y_pred.mean(axis=0)[g] - ctrl_mean[g]
+        lfc_pred_log2 = lfc_pred_ln / np.log(2)
+        if len(np.unique(pred_g)) > 1 and len(np.unique(ctrl_g)) > 1:
+            _, p_pred = stats.ranksums(pred_g, ctrl_g)
+            if p_pred < 0.05 and abs(lfc_pred_log2) > 0.5:
+                degs_pred.append(g)
     
-    # Jaccard index
-    intersection = len(top_true_idx & top_pred_idx)
-    union = len(top_true_idx | top_pred_idx)
+    intersection = len(set(degs_true) & set(degs_pred))
+    union = len(set(degs_true) | set(degs_pred))
     
     return intersection / union if union > 0 else 0.0
 
@@ -104,9 +184,9 @@ def compute_pds(predictions_dict: Dict[str, np.ndarray],
 
 
 def compute_overall_score(des: float, pds: float, mae: float,
-                          des_base: float = 0.105,
-                          pds_base: float = 0.514,
-                          mae_base: float = 0.264) -> float:
+                          des_base: float = None,
+                          pds_base: float = None,
+                          mae_base: float = None) -> float:
     """
     Official competition scoring function.
     
@@ -115,6 +195,14 @@ def compute_overall_score(des: float, pds: float, mae: float,
         PDS improvement = (pds - pds_base) / pds_base
         MAE improvement = (mae_base - mae) / mae_base  (inverted: lower MAE = better)
     """
+    if any(b is None for b in [des_base, pds_base, mae_base]):
+        warnings.warn(
+            "compute_overall_score called without baseline values. "
+            "Returning None. Pass des_base=0.105, pds_base=0.514, mae_base=0.264 "
+            "only when evaluating against competition data."
+        )
+        return None
+    
     d_imp = (des - des_base) / des_base
     p_imp = (pds - pds_base) / pds_base
     m_imp = (mae_base - mae) / mae_base
@@ -177,6 +265,8 @@ def evaluate_perturbations(predictions_dict: Dict[str, np.ndarray],
     all_true_arr = np.vstack(all_true)
     
     global_mae = compute_mae(all_true_arr, all_pred_arr)
+    global_wmse = compute_wmse(all_true_arr, all_pred_arr, control_expr)
+    global_r2w = compute_r2w_delta(all_true_arr, all_pred_arr, control_expr)
     global_des = np.mean(list(per_pert_des.values()))
     global_pds = compute_pds(predictions_dict, ground_truth_dict, k=k_pds)
     overall_score = compute_overall_score(global_des, global_pds, global_mae,
@@ -186,6 +276,8 @@ def evaluate_perturbations(predictions_dict: Dict[str, np.ndarray],
         'overall_score': overall_score,
         'global': {
             'mae': global_mae,
+            'wmse': global_wmse,
+            'r2w_delta': global_r2w,
             'des': global_des,
             'pds': global_pds,
         },
@@ -205,9 +297,11 @@ def evaluate_perturbations(predictions_dict: Dict[str, np.ndarray],
     print(f"\n{'='*60}")
     print(f"  EVALUATION RESULTS ({len(common_perts)} perturbations)")
     print(f"{'='*60}")
-    print(f"  MAE:  {global_mae:.4f}  (baseline: {mae_base:.3f})")
-    print(f"  DES:  {global_des:.4f}  (baseline: {des_base:.3f})")
-    print(f"  PDS:  {global_pds:.4f}  (baseline: {pds_base:.3f})")
+    print(f"  MAE:       {global_mae:.4f}  (baseline: {mae_base:.3f})")
+    print(f"  WMSE:      {global_wmse:.4f}")
+    print(f"  R²_w(Δ):   {global_r2w:.4f}")
+    print(f"  DES:       {global_des:.4f}  (baseline: {des_base:.3f})")
+    print(f"  PDS:       {global_pds:.4f}  (baseline: {pds_base:.3f})")
     print(f"  Overall Score: {overall_score:.4f}")
     print(f"{'='*60}\n")
     

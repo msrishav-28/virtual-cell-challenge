@@ -43,7 +43,10 @@ def load_model(model_type, checkpoint_path, n_genes, n_perts,
         )
     elif model_type == 'gnn':
         if edge_index is None:
-            edge_index = torch.randint(0, n_genes, (2, n_genes * 3))
+            raise RuntimeError(
+                "GNN model requires edge_index. Save edge_index in the checkpoint "
+                "during training (see train.py) or provide a GRN file."
+            )
         model = BiologicalGNN(
             n_genes=n_genes, n_perturbations=n_perts,
             edge_index=edge_index, return_embeddings=False,
@@ -93,8 +96,10 @@ def load_model(model_type, checkpoint_path, n_genes, n_perts,
 
 
 def predict_with_model(model, control_mean, test_perts, pert_to_id,
-                        n_cells_per_pert, device, noise_std=0.05):
+                        n_cells_per_pert, device, noise_std=0.05, rng=None):
     """Generate predictions from a neural model with population noise."""
+    if rng is None:
+        rng = np.random.default_rng(0)
     control_tensor = torch.tensor(control_mean, dtype=torch.float32).to(device)
     predictions = {}
     
@@ -115,7 +120,7 @@ def predict_with_model(model, control_mean, test_perts, pert_to_id,
             # Add noise for cell population diversity
             # (real perturbations produce heterogeneous responses)
             if noise_std > 0 and n_cells_per_pert > 1:
-                noise = np.random.randn(*pred.shape).astype(np.float32) * noise_std
+                noise = rng.standard_normal(pred.shape).astype(np.float32) * noise_std
                 pred = pred + noise
             
             predictions[pert_name] = np.clip(pred, 0, None)
@@ -233,10 +238,25 @@ def main():
                         help="Number of control cells to include")
     parser.add_argument('--noise_std', type=float, default=0.05,
                         help="Noise std for prediction diversity")
+    parser.add_argument('--test_perts_path', type=str, default=None,
+                        help='Path to text file with one test perturbation name per line')
+    parser.add_argument('--seed', type=int, default=42,
+                        help='Random seed for reproducibility')
     args = parser.parse_args()
     
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     print(f"Device: {device}")
+    
+    # Seeded RNG for reproducible noise
+    rng = np.random.default_rng(seed=args.seed)
+    
+    # Try to load pert_to_id and edge_index from checkpoint
+    ckpt_pert_to_id = None
+    ckpt_edge_index = None
+    if os.path.exists(args.checkpoint):
+        ckpt = torch.load(args.checkpoint, map_location=device, weights_only=False)
+        ckpt_pert_to_id = ckpt.get('pert_to_id', None)
+        ckpt_edge_index = ckpt.get('edge_index', None)
     
     # Load training data
     control_X_raw = None
@@ -253,10 +273,24 @@ def main():
         control_X_raw = np.array(control_X, dtype=np.float32)
         control_mean = control_X_raw.mean(axis=0).flatten()
         
-        test_perts = sorted([p for p in adata.obs['perturbation'].unique() 
-                            if p != 'CONTROL'])
-        pert_to_id = {p: i for i, p in enumerate(test_perts)}
-        n_perts = len(test_perts)
+        # Use pert_to_id from checkpoint (global mapping) if available
+        if ckpt_pert_to_id is not None:
+            pert_to_id = ckpt_pert_to_id
+            n_perts = len(pert_to_id)
+        else:
+            all_non_ctrl = sorted([p for p in adata.obs['perturbation'].unique() if p != 'CONTROL'])
+            pert_to_id = {p: i for i, p in enumerate(all_non_ctrl)}
+            n_perts = len(pert_to_id)
+        
+        # Determine test perturbations
+        if args.test_perts_path and os.path.exists(args.test_perts_path):
+            with open(args.test_perts_path) as f:
+                test_perts = [line.strip() for line in f if line.strip()]
+            print(f"Predicting {len(test_perts)} test perturbations from {args.test_perts_path}")
+        else:
+            print("[Warning] No test_perts_path provided. Predicting training perturbations only.")
+            test_perts = sorted([p for p in adata.obs['perturbation'].unique() 
+                                if p != 'CONTROL'])
     else:
         n_genes = 1000
         n_perts = 50
@@ -279,10 +313,10 @@ def main():
         model_preds = {}
         
         model = load_model('foundation', args.checkpoint, n_genes, n_perts, 
-                          device=device)
+                          edge_index=ckpt_edge_index, device=device)
         neural_preds = predict_with_model(
             model, control_mean, test_perts, pert_to_id, 
-            args.n_cells, device, noise_std=args.noise_std
+            args.n_cells, device, noise_std=args.noise_std, rng=rng
         )
         model_preds['Foundation'] = neural_preds
         
@@ -297,10 +331,10 @@ def main():
         predictions = predict_with_ensemble(model_preds, args.ensemble_config)
     else:
         model = load_model(args.model, args.checkpoint, n_genes, n_perts,
-                          device=device)
+                          edge_index=ckpt_edge_index, device=device)
         predictions = predict_with_model(
             model, control_mean, test_perts, pert_to_id,
-            args.n_cells, device, noise_std=args.noise_std
+            args.n_cells, device, noise_std=args.noise_std, rng=rng
         )
     
     # Build submission (now includes control cells)

@@ -224,7 +224,7 @@ class BiologicalGNN(nn.Module):
     def __init__(self, n_genes: int, n_perturbations: int, edge_index: torch.Tensor,
                  hidden_dim: int = 128, n_layers: int = 3, dropout: float = 0.1,
                  return_embeddings: bool = False, use_attention: bool = True,
-                 n_heads: int = 4):
+                 n_heads: int = 4, gene_names: list = None, pert_to_id: dict = None):
         super().__init__()
         
         self.n_genes = n_genes
@@ -239,10 +239,19 @@ class BiologicalGNN(nn.Module):
             nn.Linear(hidden_dim, hidden_dim),
         )
         
-        # 2. Perturbation Signal — injected at target gene node
-        self.perturbation_embedding = nn.Embedding(n_perturbations, hidden_dim)
-        # Learnable perturbation signal for injection at target gene
-        self.perturbation_signal = nn.Parameter(torch.randn(hidden_dim) * 0.02)
+        # 2. Perturbation Embedding — per-perturbation learned signal
+        self.perturbation_embedding = nn.Embedding(
+            n_perturbations, hidden_dim, padding_idx=n_perturbations - 1
+        )
+        
+        # Build pert_id -> gene_node lookup buffer (C1 fix)
+        pert_to_gene_node = torch.full((n_perturbations,), -1, dtype=torch.long)
+        if gene_names is not None and pert_to_id is not None:
+            gene_name_to_idx = {g: i for i, g in enumerate(gene_names)}
+            for pert_name, pid in pert_to_id.items():
+                if pert_name in gene_name_to_idx and pid < n_perturbations:
+                    pert_to_gene_node[pid] = gene_name_to_idx[pert_name]
+        self.register_buffer('pert_to_gene_node', pert_to_gene_node)
         
         # 3. GNN Message Passing Layers
         if use_attention:
@@ -320,17 +329,17 @@ class BiologicalGNN(nn.Module):
         h = self.gene_encoder(x.unsqueeze(-1))
         
         # 2. Inject perturbation at SPECIFIC target gene node
-        # Get perturbation embedding (global context)
+        # Get perturbation embedding (used both for local injection and global context)
         pert_emb = self.perturbation_embedding(perturbation_idx)  # (B, H)
         
-        # CRITICAL: Inject strong signal at the target gene node
-        # perturbation_idx maps to a gene index (the knocked-down gene)
-        # We add the perturbation signal specifically at that gene's node
-        for b in range(batch_size):
-            target_gene = perturbation_idx[b].item()
-            if target_gene < n_genes:
-                # Inject perturbation signal at the target gene
-                h[b, target_gene, :] = h[b, target_gene, :] + self.perturbation_signal
+        # CRITICAL: Inject signal at the correct target gene node
+        # pert_to_gene_node maps pert_id -> actual gene index in adata.var_names
+        gene_nodes = self.pert_to_gene_node[perturbation_idx]  # (B,)
+        valid_mask = (gene_nodes >= 0) & (gene_nodes < n_genes)
+        if valid_mask.any():
+            b_idx = torch.where(valid_mask)[0]
+            g_idx = gene_nodes[valid_mask]
+            h[b_idx, g_idx, :] = h[b_idx, g_idx, :] + pert_emb[b_idx]
         
         # Also add weaker global context (the perturbation identity)
         h = h + pert_emb.unsqueeze(1) * 0.1  # Scaled down — local signal dominates

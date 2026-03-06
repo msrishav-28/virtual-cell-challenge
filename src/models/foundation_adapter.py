@@ -329,29 +329,22 @@ class FoundationModelAdapter(nn.Module):
     
     @staticmethod
     def _load_scgpt(checkpoint_path, n_genes, d_model):
-        """Attempt to load scGPT. Falls back to scratch if unavailable."""
-        try:
-            import scgpt
-            # scGPT integration would go here
-            # For now, log and fall back
-            print("[scGPT] Package found but full integration pending.")
-            print("[scGPT] Using scratch backbone as fallback.")
-        except ImportError:
-            print("[scGPT] Not installed. Using scratch backbone.")
-        
-        return ScratchBackbone(n_genes=n_genes, d_model=d_model), d_model
+        """scGPT integration requires the scgpt package from GitHub."""
+        raise NotImplementedError(
+            "scGPT backbone is not implemented. Install from "
+            "https://github.com/bowang-lab/scGPT and add model loading code, "
+            "or use backbone_type='scratch' or 'embeddings' instead."
+        )
     
     @staticmethod
+    @staticmethod
     def _load_geneformer(model_path, n_genes, d_model):
-        """Attempt to load Geneformer. Falls back to scratch if unavailable."""
-        try:
-            from transformers import AutoModel
-            print("[Geneformer] transformers available but full integration pending.")
-            print("[Geneformer] Using scratch backbone as fallback.")
-        except ImportError:
-            print("[Geneformer] transformers not installed. Using scratch backbone.")
-        
-        return ScratchBackbone(n_genes=n_genes, d_model=d_model), d_model
+        """Geneformer integration requires the geneformer package."""
+        raise NotImplementedError(
+            "Geneformer backbone is not implemented. Install from "
+            "https://huggingface.co/ctheodoris/Geneformer and add model loading code, "
+            "or use backbone_type='scratch' or 'embeddings' instead."
+        )
     
     def freeze_backbone(self):
         """Freeze all backbone parameters."""

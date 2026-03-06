@@ -1,198 +1,180 @@
-# Virtual Cell Challenge 2025 Solution
+# Virtual Cell Challenge
 
-A production-grade implementation for the [Virtual Cell Challenge 2025](https://www.kaggle.com/competitions/virtual-cell-challenge), predicting cellular responses to genetic perturbations (CRISPRi) in human H1 embryonic stem cells.
+Predicting cellular responses to CRISPRi genetic perturbations in human H1 embryonic stem cells for the [Virtual Cell Challenge 2025](https://www.kaggle.com/competitions/virtual-cell-challenge).
 
-This solution integrates insights from the top 3 winning strategies with a robust biological prior framework.
+Combines causal GRN propagation, variance-weighted training, and corrected evaluation metrics — informed by ICML 2025 findings on mode collapse in perturbation prediction.
 
-## 🏆 Strategy Overview
+## Architecture
 
-| Strategy | Inspiration | Implementation |
-|----------|-------------|----------------|
-| **Foundation Architecture** | BioMap (1st Place) | `PerturbationTransformer` with gene value + identity + perturbation embeddings |
-| **Contrastive/Triplet Learning** | XLearning (2nd Place) | `CompositeLoss` with switchable NT-Xent or Triplet discrimination |
-| **Statistical Baselines** | Outlier (3rd Place) | 4 baselines: CellMean, PostMean, KNN, Ridge regression |
-| **Biological GNN** | Hybrid approaches | `BiologicalGNN` with per-gene perturbation injection + GAT attention |
-| **Foundation Adapter** | Transfer learning | `FoundationModelAdapter` wrapping scGPT / Geneformer / custom embeddings |
+| Component | Module | What It Does |
+|-----------|--------|-------------|
+| **PerturbationTransformer** | `src/models/transformer.py` | Encoder-only transformer with gene value + identity + perturbation embeddings. Delta learning. |
+| **BiologicalGNN** | `src/models/gnn.py` | GAT on gene regulatory network. Perturbation injected at the **target gene node** via `register_buffer` mapping, then propagated through the graph. |
+| **HybridModel** | `src/models/hybrid.py` | Gates transformer and GNN branches with learned sigmoid gate per gene. |
+| **Ensemble** | `src/models/ensemble.py` | Weighted averaging with metric-aware weight optimization (DES, PDS, MAE). |
+| **Baselines** | `src/models/baseline.py` | CellMean, PerturbationSpecific, KNN, Ridge — honest baselines evaluated on held-out perturbations only. |
 
-### Key Differentiators
+### Causal Edge Inference
 
-- **Per-gene perturbation injection**: CRISPRi knocks down a *specific* gene. Our GNN injects the perturbation signal at that gene's node, then propagates through the regulatory network via message passing — biologically accurate.
-- **Composite loss targeting all 3 metrics**: MSE/MAE (→ MAE metric), Contrastive/Triplet (→ PDS metric), DE-weighted (→ DES metric).
-- **Data augmentation for low-cell perturbations**: Gaussian noise, Mixup, and control-perturbed interpolation to combat the ~50-200 cells/perturbation bottleneck.
+The GNN supports two edge sources (`--edge_source`):
 
-## 📂 Project Structure
+- **`coexpression`** — Pearson correlation from control cells (correlation, not causation)
+- **`causal`** — RENGE-style directed inference: when CRISPRi knockdown of gene A causes gene B to change significantly (Wilcoxon p<0.05, |log₂FC|>0.5), that's a directed edge A→B. This is causal signal extracted directly from perturbation data.
 
-```
-virtual-cell-challenge/
-├── src/
-│   ├── models/
-│   │   ├── transformer.py          # PerturbationTransformer (scGPT-aligned)
-│   │   ├── gnn.py                  # BiologicalGNN (GAT + per-gene injection)
-│   │   ├── foundation_adapter.py   # scGPT / Geneformer adapter
-│   │   ├── hybrid.py               # HybridPredictionModel (ensemble builder)
-│   │   ├── ensemble.py             # NumpyEnsemble (weighted averaging)
-│   │   └── baseline.py             # CellMean, PostMean, KNN, Ridge baselines
-│   ├── training/
-│   │   ├── loss.py                 # CompositeLoss (MSE + Contrastive/Triplet + DE)
-│   │   ├── train.py                # Training loop (AMP, augmentation, W&B)
-│   │   ├── finetune.py             # 3-phase progressive fine-tuning
-│   │   └── hyperparam_search.py    # Optuna hyperparameter optimization
-│   ├── evaluation/
-│   │   └── metrics.py              # DES, PDS, MAE (official challenge metrics)
-│   ├── data/
-│   │   ├── dataset.py              # PerturbationDataset, DeltaLearningDataset
-│   │   ├── augmentation.py         # Gaussian noise, Mixup, interpolation
-│   │   ├── preprocessing.py        # scanpy QC → normalize → HVG → PCA → Harmony
-│   │   ├── biological_knowledge.py # GRN builder (STRING/KEGG/coexpr) + features
-│   │   └── mock_data.py            # Synthetic data generator for testing
-│   └── utils/
-│       ├── config.py               # VCCConfig dataclass
-│       └── seed.py                 # Reproducibility utility
-├── scripts/
-│   ├── generate_submission.py      # Submission builder (control cells + .vcc)
-│   ├── download_data.py            # Dataset fetcher
-│   ├── run_baselines_test.py       # Baseline verification
-│   └── run_advanced_models_test.py # Model verification
-├── notebooks/
-│   ├── 01_eda.py                   # Exploratory Data Analysis
-│   └── 02_pipeline_demo.py         # End-to-end pipeline demonstration
-└── requirements.txt
-```
-
-## 🚀 Getting Started
-
-### 1. Installation
-
-```bash
-pip install -r requirements.txt
-```
-
-**Key dependencies**: `torch`, `anndata`, `scanpy`, `scikit-learn`, `numpy`, `pandas`
-
-**Optional**: `torch_geometric` (for PyG GATConv), `mygene` (for GO features), `wandb` (logging), `optuna` (HPO)
-
-### 2. Data
-
-Place your training data at `data/raw/train.h5ad`, or use mock data for testing:
-
-```python
-from src.data.mock_data import generate_mock_anndata
-adata = generate_mock_anndata(n_cells=800, n_genes=500, n_perturbations=15)
-```
-
-### 3. Preprocessing
-
-```python
-from src.data.preprocessing import preprocess_vcc_data
-adata_clean = preprocess_vcc_data(adata, n_top_genes=2000, batch_correct=True)
-```
-
-### 4. Training
-
-```bash
-# Transformer with contrastive loss + mixed precision
-python -m src.training.train --model transformer --epochs 50 --use_embeddings \
-    --discrimination contrastive --amp --data_path data/raw/train.h5ad
-
-# GNN with triplet loss + 3x augmentation
-python -m src.training.train --model gnn --epochs 50 --use_embeddings \
-    --discrimination triplet --augment 3 --data_path data/raw/train.h5ad
-```
-
-**All training flags:**
-
-| Flag | Default | Description |
-|------|---------|-------------|
-| `--model` | `transformer` | `transformer` or `gnn` |
-| `--epochs` | `50` | Training epochs |
-| `--lr` | `1e-4` | Learning rate |
-| `--batch_size` | `32` | Batch size |
-| `--alpha` | `1.0` | Reconstruction loss weight |
-| `--beta` | `0.1` | Discrimination loss weight |
-| `--gamma` | `0.05` | DE loss weight |
-| `--discrimination` | `contrastive` | `contrastive` or `triplet` |
-| `--amp` | off | Mixed precision training |
-| `--augment` | `1` | Augmentation factor (1 = none) |
-| `--use_embeddings` | off | Enable discrimination loss |
-| `--wandb` | off | W&B logging |
-
-### 5. Submission
-
-```bash
-python scripts/generate_submission.py --model transformer \
-    --checkpoint checkpoints/best_transformer.pt \
-    --data_path data/raw/train.h5ad \
-    --output submission.h5ad --n_cells 100 --n_control 500
-```
-
-Submission includes:
-- 500 control cells (with noise for diversity)
-- 100 predicted perturbed cells per perturbation (with noise)
-- Automatic `.vcc` packaging via `cell_eval` if installed
-
-## 🧠 Model Details
-
-### PerturbationTransformer
-
-**Architecture**: Encoder-only Transformer (scGPT-aligned)
-
-- **Inputs**: Gene value embedding (continuous → d_model) + Gene identity embedding + Perturbation embedding
-- **Output**: Predicted Δexpression (delta learning)
-- **Features**: Gradient checkpointing, optional embedding output for contrastive loss
-
-### BiologicalGNN
-
-**Architecture**: Graph Attention Network on Gene Regulatory Network
-
-- **Graph**: Nodes = genes, Edges = regulatory interactions (STRING/KEGG/co-expression)
-- **Key innovation**: Perturbation signal injected at the **specific target gene node**, not broadcast globally. This models real CRISPRi biology where gene knockdown propagates through the regulatory network.
-- **Supports**: Multi-head GAT attention (`use_attention=True`) or basic GCN (`use_attention=False`)
-
-### CompositeLoss
+### Loss Functions
 
 $$\mathcal{L} = \alpha \cdot \mathcal{L}_{\text{recon}} + \beta \cdot \mathcal{L}_{\text{disc}} + \gamma \cdot \mathcal{L}_{\text{DE}}$$
 
 | Component | Targets | Options |
 |-----------|---------|---------|
-| Reconstruction | MAE metric | 50/50 MAE + MSE blend |
-| Discrimination | PDS metric | NT-Xent (contrastive) or Triplet loss |
+| Reconstruction | MAE metric | `--reconstruction mae` (0.5 MAE + 0.5 MSE) or `--reconstruction wmse` (variance-weighted MSE — prevents mode collapse) |
+| Discrimination | PDS metric | `--discrimination contrastive` (NT-Xent) or `triplet` (semi-hard negative mining) |
 | DE-weighted | DES metric | Top-K DEGs upweighted 5× |
 
-### FoundationModelAdapter
+**WMSE** (from ICML 2025): weights each gene by its perturbation-induced variance, so predicting zero-delta for strongly affected genes is heavily penalized.
 
-Wraps pre-trained models behind a unified interface:
-- **scGPT**: Transformer-based single-cell foundation model
-- **Geneformer**: Attention-based gene expression encoder
-- **Custom embeddings**: Load pre-computed gene embeddings (`.npy`)
-- **Learnable**: Randomly initialized (no pre-training needed)
+## Evaluation Metrics
 
-Supports 3-phase progressive fine-tuning: frozen → partial unfreeze → full fine-tune.
+| Metric | Description | Implementation |
+|--------|-------------|----------------|
+| **MAE** | Mean Absolute Error | Standard |
+| **DES** | Differential Expression Score | Wilcoxon rank-sum + p<0.05 + \|log₂FC\|>0.5 threshold, Jaccard overlap |
+| **PDS** | Perturbation Discrimination Score | KNN alignment of predicted vs true centroids |
+| **WMSE** | Variance-Weighted MSE | Penalizes mode collapse — genes with large true deltas dominate |
+| **R²_w(Δ)** | Weighted R² on deltas | Measures explained perturbation variance. Positive = better than mean prediction. |
 
-## 📊 Evaluation Metrics
+WMSE and R²_w(Δ) are computed automatically by `evaluate_perturbations()`.
 
-| Metric | Description | Our Optimization |
-|--------|-------------|-----------------|
-| **DES** | Differential Expression Score — overlap of top-K DEGs | DE-weighted loss (γ=0.05) |
-| **PDS** | Perturbation Discrimination Score — are perturbations distinguishable? | Contrastive/Triplet loss (β=0.1) |
-| **MAE** | Mean Absolute Error — raw prediction accuracy | MSE+MAE reconstruction (α=1.0) |
+## Project Structure
 
-**Overall Score** = mean of relative improvements over baseline for each metric.
+```
+virtual-cell-challenge/
+├── src/
+│   ├── models/
+│   │   ├── transformer.py          # PerturbationTransformer
+│   │   ├── gnn.py                  # BiologicalGNN (register_buffer gene targeting)
+│   │   ├── hybrid.py               # Gated transformer+GNN hybrid
+│   │   ├── ensemble.py             # Metric-aware weighted ensemble
+│   │   ├── foundation_adapter.py   # Backbone adapter (scratch / embeddings)
+│   │   ├── pretrained_embeddings.py # Gene embedding loader with coverage guard
+│   │   └── baseline.py             # Statistical baselines
+│   ├── training/
+│   │   ├── loss.py                 # CompositeLoss, WMSELoss, ContrastiveLoss, TripletLoss
+│   │   ├── train.py                # Training loop (AMP, augmentation, W&B)
+│   │   ├── finetune.py             # 3-phase progressive fine-tuning
+│   │   └── hyperparam_search.py    # Optuna HPO (on real data)
+│   ├── evaluation/
+│   │   └── metrics.py              # MAE, WMSE, R²_w(Δ), DES, PDS
+│   ├── data/
+│   │   ├── dataset.py              # PerturbationDataset (global pert_to_id)
+│   │   ├── augmentation.py         # Noise, Mixup, interpolation (Beta(5,1))
+│   │   ├── preprocessing.py        # scanpy QC → normalize → log1p → HVG subset
+│   │   ├── biological_knowledge.py # GRN edges: STRING, KEGG, co-expression, causal
+│   │   └── mock_data.py            # Synthetic data for testing
+│   └── utils/
+│       ├── config.py               # VCCConfig (single source of truth)
+│       └── seed.py                 # Reproducibility
+├── scripts/
+│   ├── generate_submission.py      # Submission builder (seeded noise, checkpoint context)
+│   ├── run_full_pipeline.py        # End-to-end pipeline
+│   ├── download_data.py            # Dataset fetcher
+│   └── verify_submission_pipeline.py
+├── notebooks/
+│   ├── 01_eda.py                   # Exploratory Data Analysis
+│   └── 02_pipeline_demo.py         # Pipeline demonstration
+├── docs/                           # Research notes and analysis
+│   ├── final.md                    # VCC 2025 winner strategy analysis
+│   ├── fix1.md                     # Bug identification document 1
+│   ├── fix2.md                     # Bug identification document 2
+│   ├── logic.md                    # Technical + literature verification of all fixes
+│   ├── achieve.md                  # Publication roadmap
+│   ├── verdict.md                  # Honest assessment of codebase vs winners
+│   └── masterplan.md               # Project plan
+└── requirements.txt
+```
 
-## 📓 Notebooks
+## Quick Start
 
-| Notebook | Description |
-|----------|-------------|
-| `01_eda.py` | QC metrics, perturbation distribution, DEG analysis, UMAP, baseline benchmarks |
-| `02_pipeline_demo.py` | End-to-end: preprocessing → augmentation → GRN → training → eval → submission |
+### Install
 
-Open in VS Code with Python cell markers (`# %%`) for interactive execution.
+```bash
+pip install -r requirements.txt
+```
 
-## 🔬 Biological Knowledge Integration
+**Required**: `torch`, `anndata`, `scanpy`, `scikit-learn`, `scipy`, `numpy`, `pandas`
+**Optional**: `torch_geometric`, `wandb`, `optuna`
 
-- **STRING database**: Protein-protein interaction edges (score ≥ 700)
-- **KEGG pathways**: Complete subgraph per pathway (weight ∝ 1/pathway_size)
-- **Co-expression**: Top-K correlated genes from training data
-- **BiologicalFeatureExtractor**: Network degree, betweenness centrality, GO terms (via mygene), expression statistics, perturbation target indicators
+### Train
+
+```bash
+# Transformer with WMSE loss (prevents mode collapse)
+python -m src.training.train --model transformer --reconstruction wmse \
+    --epochs 50 --data_path data/raw/train.h5ad
+
+# GNN with causal edges + WMSE
+python -m src.training.train --model gnn --edge_source causal --reconstruction wmse \
+    --epochs 50 --data_path data/raw/train.h5ad
+
+# GNN with co-expression edges + standard loss + triplet discrimination
+python -m src.training.train --model gnn --edge_source coexpression \
+    --discrimination triplet --use_embeddings --augment 3 \
+    --data_path data/raw/train.h5ad
+```
+
+### Training Flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--model` | `transformer` | `transformer` or `gnn` |
+| `--reconstruction` | `mae` | `mae` (MAE+MSE blend) or `wmse` (variance-weighted) |
+| `--edge_source` | `coexpression` | `coexpression` or `causal` (GNN only) |
+| `--discrimination` | `contrastive` | `contrastive` or `triplet` |
+| `--alpha` | `1.0` | Reconstruction loss weight |
+| `--beta` | `0.1` | Discrimination loss weight |
+| `--gamma` | `0.05` | DE loss weight |
+| `--epochs` | `50` | Training epochs |
+| `--lr` | `1e-4` | Learning rate |
+| `--batch_size` | `32` | Batch size |
+| `--augment` | `1` | Augmentation factor (1 = none) |
+| `--amp` | off | Mixed precision training |
+| `--use_embeddings` | off | Enable discrimination loss |
+
+### Generate Submission
+
+```bash
+python scripts/generate_submission.py --model gnn \
+    --checkpoint checkpoints/best_gnn.pt \
+    --data_path data/raw/train.h5ad \
+    --test_perts_path data/test_perturbations.txt \
+    --output submission.h5ad --n_cells 100 --n_control 500
+```
+
+The checkpoint contains `pert_to_id`, `gene_names`, and `edge_index` — no need to reconstruct them from data.
+
+## Key Design Decisions
+
+**Global perturbation vocabulary**: A single `pert_to_id` mapping is built from all perturbations before train/val split, ensuring embedding IDs are consistent across splits.
+
+**Unknown perturbation handling**: `padding_idx = n_perturbations` reserves a zeroed, frozen embedding for any perturbation not seen during training.
+
+**DES with log₂FC conversion**: Scanpy `log1p` uses natural log. LFC values are divided by `ln(2)` before applying the |log₂FC| > 0.5 threshold to match competition specification.
+
+**No batch correction on adata.X**: Harmony only corrects PCA embeddings by design. `regress_out` and ComBat introduce artifacts (Luecken et al. 2024). Batch is better handled as a model covariate.
+
+**Semi-hard negative mining**: Triplet loss uses semi-hard negatives (farther than positive but within margin) when available, falling back to hard negatives. Prevents training instability from hardest mining in early epochs.
+
+## Documentation
+
+Research notes and analysis are in [`docs/`](docs/):
+
+| Document | Content |
+|----------|---------|
+| [final.md](docs/final.md) | VCC 2025 winner strategy analysis |
+| [fix1.md](docs/fix1.md) | 17 identified bugs with fixes |
+| [fix2.md](docs/fix2.md) | 23 identified bugs with fixes |
+| [logic.md](docs/logic.md) | Technical + literature verification of all 23 bugs |
+| [achieve.md](docs/achieve.md) | Publication roadmap — tier-1 paper strategy |
+| [verdict.md](docs/verdict.md) | Honest assessment of codebase vs competition winners |
 
 ## License
 

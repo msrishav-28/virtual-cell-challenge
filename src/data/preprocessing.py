@@ -188,17 +188,16 @@ def batch_correct(adata: ad.AnnData, batch_key: str = 'batch',
         return adata
     
     if method == 'harmony':
-        try:
-            import scanpy.external as sce
-            sce.pp.harmony_integrate(adata, batch_key)
-            if verbose:
-                print(f"[Batch] Harmony correction across {n_batches} batches")
-        except (ImportError, Exception) as e:
-            warnings.warn(f"Harmony failed ({e}). Trying regression.")
-            sc.pp.regress_out(adata, [batch_key])
-            if verbose:
-                print(f"[Batch] Regression correction across {n_batches} batches")
+        # Harmony only corrects PCA embedding (obsm), not adata.X.
+        # regress_out and combat both introduce artifacts per benchmarks
+        # (Luecken et al. 2024). Skip batch correction and let the model
+        # learn batch-invariant representations from the raw expression.
+        if verbose:
+            print(f"[Batch] Skipping — no artifact-free method modifies adata.X. "
+                  f"Consider adding batch as a model covariate instead.")
     elif method == 'regress':
+        # regress_out is designed for technical covariates (UMI, cell cycle),
+        # not for non-linear sequencing batch effects.
         sc.pp.regress_out(adata, [batch_key])
         if verbose:
             print(f"[Batch] Regression correction across {n_batches} batches")
@@ -216,7 +215,7 @@ def preprocess_vcc_data(path: str,
                         batch_key: str = 'batch',
                         do_qc: bool = True,
                         do_hvg: bool = True,
-                        do_pca: bool = True,
+                        do_pca: bool = False,
                         do_batch_correct: bool = False,
                         verbose: bool = True) -> ad.AnnData:
     """
@@ -254,6 +253,11 @@ def preprocess_vcc_data(path: str,
     
     if do_hvg:
         adata = select_hvg(adata, n_top_genes, subset=False, verbose=verbose)
+        # Actually subset to HVGs — select_hvg with subset=False only annotates
+        if 'highly_variable' in adata.var.columns:
+            adata = adata[:, adata.var['highly_variable']].copy()
+            if verbose:
+                print(f"[HVG] Subsetted to {adata.n_vars} highly variable genes")
     
     if do_pca:
         adata = run_pca(adata, n_pca_comps, verbose)

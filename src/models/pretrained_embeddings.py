@@ -137,6 +137,18 @@ def map_gene_names(pretrained_embeddings: np.ndarray,
     print(f"[Embeddings] Gene mapping: {matched}/{len(target_gene_names)} matched "
           f"({coverage:.1f}% coverage)")
     
+    if coverage < 50.0:
+        raise ValueError(
+            f"Gene embedding coverage critically low: {coverage:.1f}% "
+            f"({matched}/{len(target_gene_names)} matched). "
+            f"Check that embedding file gene names match adata.var_names format "
+            f"(HGNC symbol vs Ensembl ID vs ENSG... prefix)."
+        )
+    elif coverage < 80.0:
+        import warnings
+        warnings.warn(f"Gene embedding coverage low: {coverage:.1f}%. "
+                      f"Consider a gene name mapping file.")
+    
     return mapped
 
 

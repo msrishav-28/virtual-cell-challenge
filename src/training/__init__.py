@@ -1,4 +1,4 @@
 from .loss import (
     ContrastiveLoss, TripletPerturbationLoss,
-    CompositeLoss, DifferentialExpressionLoss
+    CompositeLoss, DifferentialExpressionLoss, WMSELoss
 )

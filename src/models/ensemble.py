@@ -206,24 +206,27 @@ class NumpyEnsemble:
 def optimize_ensemble_weights(predictions: Dict[str, Dict[str, np.ndarray]],
                               ground_truth: Dict[str, np.ndarray],
                               metric: str = "mae",
-                              n_trials: int = 100) -> Dict[str, float]:
+                              n_trials: int = 100,
+                              control_expr: np.ndarray = None) -> Dict[str, float]:
     """
     Find optimal ensemble weights via random search.
     
     Args:
         predictions: {model_name: {pert_name: array}}
         ground_truth: {pert_name: array}
-        metric: "mae" | "des" — which metric to optimize
+        metric: "mae" | "des" | "pds" — which metric to optimize
         n_trials: Number of random weight combinations to try
+        control_expr: (n_ctrl_cells, n_genes) — required for DES metric
         
     Returns:
         {model_name: optimal_weight}
     """
-    from src.evaluation.metrics import compute_mae
+    from src.evaluation.metrics import compute_mae, compute_des, compute_pds
     
     model_names = list(predictions.keys())
     n_models = len(model_names)
     
+    # Higher is better for DES/PDS; lower is better for MAE
     best_score = float('inf') if metric == "mae" else float('-inf')
     best_weights = None
     
@@ -249,12 +252,27 @@ def optimize_ensemble_weights(predictions: Dict[str, Dict[str, np.ndarray]],
                               else ground_truth[p].reshape(1, -1) 
                               for p in common_perts])
         
-        score = compute_mae(all_true, all_pred)
+        if metric == "mae":
+            score = compute_mae(all_true, all_pred)
+            improved = score < best_score
+        elif metric == "des":
+            if control_expr is None:
+                raise ValueError("control_expr required for DES metric optimization")
+            score = np.mean([
+                compute_des(ground_truth[p], ensemble_preds[p], control_expr)
+                for p in common_perts
+            ])
+            improved = score > best_score
+        elif metric == "pds":
+            pred_dict = {p: ensemble_preds[p] for p in common_perts}
+            gt_dict = {p: ground_truth[p] for p in common_perts}
+            score = compute_pds(pred_dict, gt_dict, k=5)
+            improved = score > best_score
+        else:
+            score = compute_mae(all_true, all_pred)
+            improved = score < best_score
         
-        if metric == "mae" and score < best_score:
-            best_score = score
-            best_weights = weights
-        elif metric != "mae" and score > best_score:
+        if improved:
             best_score = score
             best_weights = weights
     

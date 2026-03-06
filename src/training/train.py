@@ -183,6 +183,12 @@ def main():
     parser.add_argument('--discrimination', type=str, default='contrastive',
                         choices=['contrastive', 'triplet'],
                         help="PDS loss type")
+    parser.add_argument('--reconstruction', type=str, default='mae',
+                        choices=['mae', 'wmse'],
+                        help="Reconstruction loss type: 'mae' (0.5*MAE+0.5*MSE) or 'wmse' (variance-weighted MSE)")
+    parser.add_argument('--edge_source', type=str, default='coexpression',
+                        choices=['coexpression', 'causal'],
+                        help="GRN edge source for GNN: 'coexpression' or 'causal' (RENGE-style)")
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--data_path', type=str, default=None,
                         help="Path to .h5ad file (uses mock data if not provided)")
@@ -242,11 +248,12 @@ def main():
     
     # --- Model ---
     return_embeddings = args.use_embeddings
+    edge_index = None  # Only set for GNN
     
     if args.model == 'transformer':
         model = PerturbationTransformer(
             n_genes=n_genes,
-            n_perturbations=n_perts,
+            n_perturbations=n_perts + 1,  # +1 for unknown padding slot (C3)
             d_model=256,
             nhead=4,
             num_layers=4,
@@ -254,17 +261,46 @@ def main():
             return_embeddings=return_embeddings,
         )
     elif args.model == 'gnn':
-        # Mock edge_index (in production, load from STRING/KEGG)
-        n_edges = n_genes * 3
-        edge_index = torch.randint(0, n_genes, (2, n_edges))
+        # Build real GRN edges from training data
+        from src.data.biological_knowledge import build_grn_edges
+        control_mask = adata.obs['is_control'].values.astype(bool)
+        control_X = adata[control_mask].X
+        if hasattr(control_X, 'toarray'):
+            control_X = control_X.toarray()
+        control_X = np.array(control_X, dtype=np.float32)
+        
+        if args.edge_source == 'causal':
+            # RENGE-style: use perturbation knockdowns to infer directed edges
+            full_X = adata.X
+            if hasattr(full_X, 'toarray'):
+                full_X = full_X.toarray()
+            full_X = np.array(full_X, dtype=np.float32)
+            pert_labels = adata.obs['perturbation'].values
+            edge_index, edge_weights = build_grn_edges(
+                gene_names=list(adata.var_names),
+                sources=["causal"],
+                expression_matrix=full_X,
+                perturbation_labels=pert_labels,
+                max_edges=100000,
+            )
+        else:
+            edge_index, edge_weights = build_grn_edges(
+                gene_names=list(adata.var_names),
+                sources=["coexpression"],
+                expression_matrix=control_X,
+                coexpression_top_k=15,
+                max_edges=100000,
+            )
         model = BiologicalGNN(
             n_genes=n_genes,
-            n_perturbations=n_perts,
+            n_perturbations=n_perts + 1,  # +1 for unknown padding slot (C3)
             edge_index=edge_index,
             hidden_dim=128,
             n_layers=3,
             dropout=0.1,
             return_embeddings=return_embeddings,
+            gene_names=list(adata.var_names),
+            pert_to_id=train_ds.pert_to_id,
         )
     
     model = model.to(device)
@@ -278,6 +314,7 @@ def main():
         beta=args.beta if return_embeddings else 0.0,
         gamma=args.gamma,
         discrimination_type=args.discrimination,
+        reconstruction_type=args.reconstruction,
     )
     
     scheduler = build_scheduler(
@@ -360,6 +397,9 @@ def main():
                 'model_state_dict': model.state_dict(),
                 'optimizer_state_dict': optimizer.state_dict(),
                 'val_loss': best_val_loss,
+                'pert_to_id': train_ds.pert_to_id,
+                'gene_names': list(adata.var_names),
+                'edge_index': edge_index.cpu() if args.model == 'gnn' else None,
                 'config': {
                     'model_type': args.model,
                     'n_genes': n_genes,

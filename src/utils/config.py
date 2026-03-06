@@ -54,8 +54,9 @@ class VCCConfig:
     warmup_epochs: int = 5
     
     # --- Loss Function ---
-    loss_alpha: float = 0.1    # Contrastive loss weight
-    loss_beta: float = 0.05    # Differential expression loss weight
+    loss_alpha: float = 1.0    # Reconstruction loss weight
+    loss_beta: float = 0.1     # Discrimination loss weight
+    loss_gamma: float = 0.05   # Differential expression loss weight
     loss_temperature: float = 0.1
     delta_learning: bool = True  # Predict changes, not absolutes (CRITICAL)
     

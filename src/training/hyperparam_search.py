@@ -237,6 +237,7 @@ def evaluate_config(config: HyperparamConfig, train_loader, val_loader,
 def run_hyperparameter_search(search_mode: str = "random",
                                n_trials: int = 10,
                                max_epochs_per_trial: int = 5,
+                               data_path: str = None,
                                n_cells: int = 400,
                                n_genes: int = 300,
                                n_perts: int = 10,
@@ -250,7 +251,13 @@ def run_hyperparameter_search(search_mode: str = "random",
     print(f"Device: {device}")
     
     # Generate data once
-    adata = generate_mock_anndata(n_cells=n_cells, n_genes=n_genes, n_perturbations=n_perts)
+    if data_path and os.path.exists(data_path):
+        import anndata as ad
+        adata = ad.read_h5ad(data_path)
+        print(f"[HP Search] Real data: {adata.n_obs} × {adata.n_vars}")
+    else:
+        print("[HP Search] WARNING: Using mock data — results NOT transferable to real data")
+        adata = generate_mock_anndata(n_cells=n_cells, n_genes=n_genes, n_perturbations=n_perts)
     train_loader, val_loader, train_ds = create_dataloaders(
         adata, batch_size=32, delta=True, val_split=0.2, seed=seed
     )
@@ -322,11 +329,14 @@ if __name__ == '__main__':
     parser.add_argument('--trials', type=int, default=10)
     parser.add_argument('--epochs', type=int, default=5)
     parser.add_argument('--seed', type=int, default=42)
+    parser.add_argument('--data_path', type=str, default=None,
+                        help='Path to .h5ad file (uses mock data if not provided)')
     args = parser.parse_args()
     
     run_hyperparameter_search(
         search_mode=args.mode,
         n_trials=args.trials,
         max_epochs_per_trial=args.epochs,
+        data_path=args.data_path,
         seed=args.seed,
     )

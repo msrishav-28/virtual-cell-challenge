@@ -67,7 +67,7 @@ def interpolate_control_perturbed(control_X: np.ndarray, perturbed_X: np.ndarray
     interp_cells = []
     for _ in range(n_interpolations):
         # Random perturbation "strength" — biased toward full knockdown
-        lam = rng.beta(2.0, 1.0)  # Skewed toward 1.0 (full perturbation)
+        lam = rng.beta(5.0, 1.0)  # Skewed toward 1.0 (mean=0.833, less control blending)
         
         # Pick a random perturbed cell
         idx = rng.randint(perturbed_X.shape[0])

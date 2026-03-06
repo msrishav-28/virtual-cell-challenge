@@ -28,13 +28,15 @@ class PerturbationDataset(Dataset):
     """
     
     def __init__(self, adata: ad.AnnData, control_label: str = "CONTROL",
-                 pert_col: str = "perturbation", control_col: str = "is_control"):
+                 pert_col: str = "perturbation", control_col: str = "is_control",
+                 global_pert_to_id: Optional[Dict[str, int]] = None):
         """
         Args:
             adata: AnnData object with expression data
             control_label: Label for control cells in obs
             pert_col: Column name for perturbation labels
             control_col: Column name for control indicator
+            global_pert_to_id: Shared perturbation->ID mapping (must be same for train/val)
         """
         self.adata = adata
         self.control_label = control_label
@@ -53,11 +55,16 @@ class PerturbationDataset(Dataset):
         self.perturbed_indices = np.where(self.perturbed_mask)[0]
         
         # Build perturbation name -> integer ID mapping
-        pert_names = adata.obs[pert_col].values
-        unique_perts = sorted([p for p in np.unique(pert_names) if p != control_label])
-        self.pert_to_id = {name: i for i, name in enumerate(unique_perts)}
-        self.id_to_pert = {i: name for name, i in self.pert_to_id.items()}
-        self.n_perturbations = len(unique_perts)
+        if global_pert_to_id is not None:
+            self.pert_to_id = global_pert_to_id
+            self.id_to_pert = {v: k for k, v in global_pert_to_id.items()}
+            self.n_perturbations = len(global_pert_to_id)
+        else:
+            pert_names = adata.obs[pert_col].values
+            unique_perts = sorted([p for p in np.unique(pert_names) if p != control_label])
+            self.pert_to_id = {name: i for i, name in enumerate(unique_perts)}
+            self.id_to_pert = {i: name for name, i in self.pert_to_id.items()}
+            self.n_perturbations = len(unique_perts)
         self.n_genes = adata.n_vars
         
         # Pre-extract perturbed cell data for fast access
@@ -83,7 +90,7 @@ class PerturbationDataset(Dataset):
         """
         target = self.X_perturbed[idx]
         pert_name = self.pert_labels[idx]
-        pert_id = self.pert_to_id.get(pert_name, 0)
+        pert_id = self.pert_to_id.get(pert_name, self.n_perturbations)  # unknown -> padding slot
         
         return (
             torch.tensor(self.control_mean, dtype=torch.float32),
@@ -122,7 +129,7 @@ class DeltaLearningDataset(PerturbationDataset):
         """
         target = self.X_perturbed[idx]
         pert_name = self.pert_labels[idx]
-        pert_id = self.pert_to_id.get(pert_name, 0)
+        pert_id = self.pert_to_id.get(pert_name, self.n_perturbations)  # unknown -> padding slot
         
         # DELTA = perturbed - control
         delta = target - self.control_mean
@@ -164,12 +171,16 @@ def create_dataloaders(adata: ad.AnnData, batch_size: int = 32,
     
     # Split by perturbation (realistic evaluation)
     all_perts = adata.obs['perturbation'].unique()
-    non_control = [p for p in all_perts if p != 'CONTROL']
+    non_control = sorted([p for p in all_perts if p != 'CONTROL'])  # sorted for reproducibility
     rng.shuffle(non_control)
     
     n_val = max(1, int(len(non_control) * val_split))
     val_perts = set(non_control[:n_val])
     train_perts = set(non_control[n_val:])
+    
+    # Global pert_to_id built from ALL perturbations before split
+    all_non_ctrl = sorted([p for p in all_perts if p != 'CONTROL'])
+    global_pert_to_id = {name: i for i, name in enumerate(all_non_ctrl)}
     
     # Control cells go to both
     control_mask = adata.obs['is_control'].values.astype(bool)
@@ -181,16 +192,17 @@ def create_dataloaders(adata: ad.AnnData, batch_size: int = 32,
     
     DatasetClass = DeltaLearningDataset if delta else PerturbationDataset
     
-    train_ds = DatasetClass(train_adata)
-    val_ds = DatasetClass(val_adata)
+    train_ds = DatasetClass(train_adata, global_pert_to_id=global_pert_to_id)
+    val_ds = DatasetClass(val_adata, global_pert_to_id=global_pert_to_id)
     
+    _pin = torch.cuda.is_available()
     train_loader = torch.utils.data.DataLoader(
         train_ds, batch_size=batch_size, shuffle=True, 
-        num_workers=num_workers, pin_memory=True, drop_last=True
+        num_workers=num_workers, pin_memory=_pin, drop_last=False
     )
     val_loader = torch.utils.data.DataLoader(
         val_ds, batch_size=batch_size, shuffle=False,
-        num_workers=num_workers, pin_memory=True
+        num_workers=num_workers, pin_memory=_pin
     )
     
     print(f"[DataLoader] Train: {len(train_ds)} cells ({len(train_perts)} perts), "

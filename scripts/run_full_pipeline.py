@@ -41,7 +41,7 @@ def train_foundation_model(train_loader, val_loader, n_genes, n_perts,
     model = FoundationModelAdapter.from_pretrained(
         backbone_type=args.backbone,
         n_genes=n_genes,
-        n_perturbations=n_perts,
+        n_perturbations=n_perts + 1,  # +1 for unknown padding slot (C3)
         d_model=args.d_model,
         return_embeddings=True,
         embeddings_path=args.embeddings_path,
@@ -198,7 +198,16 @@ def main():
     n_genes = train_ds.n_genes
     n_perts = train_ds.n_perturbations
     
-    # Ground truth for evaluation
+    # Split perturbations for proper evaluation (no data leakage)
+    rng_split = np.random.RandomState(args.seed)
+    all_perts = adata.obs['perturbation'].unique()
+    non_control = sorted([p for p in all_perts if p != 'CONTROL'])
+    rng_split.shuffle(non_control)
+    n_val = max(1, int(len(non_control) * 0.2))
+    val_perts = set(non_control[:n_val])
+    train_perts = set(non_control[n_val:])
+    
+    # Ground truth for evaluation — val perts only
     control_mask = adata.obs['is_control'].values.astype(bool)
     control_X = adata[control_mask].X
     if hasattr(control_X, 'toarray'):
@@ -206,12 +215,16 @@ def main():
     control_expr = np.array(control_X)
     
     gt_dict = {}
-    test_perts = sorted([p for p in adata.obs['perturbation'].unique() if p != 'CONTROL'])
+    test_perts = sorted(val_perts)
     for pert in test_perts:
         X = adata[adata.obs['perturbation'] == pert].X
         if hasattr(X, 'toarray'):
             X = X.toarray()
         gt_dict[pert] = np.array(X)
+    
+    # Build train-only adata for baseline fitting (no leakage)
+    train_mask = control_mask | adata.obs['perturbation'].isin(train_perts).values
+    train_adata = adata[train_mask].copy()
     
     # ========== 2. BASELINES ==========
     print("\n[2/5] Evaluating baselines...")
@@ -220,25 +233,25 @@ def main():
     
     # CellMean
     cm = CellMeanBaseline()
-    cm.fit(adata)
+    cm.fit(train_adata)
     cm_preds = {}
     for pert in test_perts:
         n = min(50, gt_dict[pert].shape[0])
         cm_preds[pert] = cm.predict([pert], n_cells_per_perturbation=n)
     baseline_predictions['CellMean'] = cm_preds
     
-    # PertSpecific
+    # PertSpecific — fit on train only
     ps = PerturbationSpecificBaseline()
-    ps.fit(adata)
+    ps.fit(train_adata)
     ps_preds = {}
     for pert in test_perts:
         n = min(50, gt_dict[pert].shape[0])
         ps_preds[pert] = ps.predict([pert], n_cells_per_perturbation=n)
     baseline_predictions['PertSpecific'] = ps_preds
     
-    # LinearReg
+    # LinearReg — fit on train only
     lr_model = LinearRegressionBaseline()
-    lr_model.fit(adata)
+    lr_model.fit(train_adata)
     lr_preds = {}
     for pert in test_perts:
         n = min(50, gt_dict[pert].shape[0])

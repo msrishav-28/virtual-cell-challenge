@@ -43,7 +43,7 @@ def train_one_epoch(model, loader, optimizer, criterion, device, epoch,
         pert_idx = pert_idx.to(device)
         target = target.to(device)
         
-        optimizer.zero_grad()
+        optimizer.zero_grad(set_to_none=True)
         
         # Forward
         output = model(expr, pert_idx)
@@ -184,7 +184,7 @@ def run_phase(model, train_loader, val_loader, criterion, device,
 def main():
     parser = argparse.ArgumentParser(description="VCC Foundation Model Fine-tuning")
     parser.add_argument('--backbone', type=str, default='scratch',
-                        choices=['scratch', 'embeddings', 'scgpt', 'geneformer'])
+                        choices=['scratch', 'embeddings'])
     parser.add_argument('--embeddings_path', type=str, default=None)
     parser.add_argument('--epochs', type=int, default=10,
                         help="Total epochs (split across phases)")

@@ -32,13 +32,14 @@ class HybridPredictionModel(nn.Module):
         self.foundation = foundation_model
         self.gnn = gnn_model
         self.n_genes = n_genes
+        self._last_alpha = None  # store gate activations for diagnostics
         
         # Per-gene gating network: learns which model to trust per gene
         self.gate = nn.Sequential(
             nn.Linear(n_genes * 2, gate_hidden),
             nn.ReLU(),
             nn.Linear(gate_hidden, n_genes),
-            nn.Sigmoid(),  # Output in [0, 1]
+            # NO Sigmoid here — single sigmoid applied in forward
         )
         
         # Temperature for gate softness
@@ -76,10 +77,11 @@ class HybridPredictionModel(nn.Module):
             gnn_pred - expression,         # GNN delta
         ], dim=-1)  # (B, 2G)
         
-        alpha = self.gate(gate_input)  # (B, G) ∈ [0, 1]
+        alpha = self.gate(gate_input)  # (B, G) unbounded logits
         
-        # Apply temperature scaling
-        alpha = torch.sigmoid((alpha - 0.5) * self.temperature)
+        # Single sigmoid with temperature scaling
+        alpha = torch.sigmoid(alpha * self.temperature)
+        self._last_alpha = alpha.detach()  # cache for diagnostics
         
         # Weighted combination
         predicted = alpha * foundation_pred + (1 - alpha) * gnn_pred
@@ -94,12 +96,18 @@ class HybridPredictionModel(nn.Module):
     def get_gate_stats(self) -> dict:
         """Get gate statistics for analysis."""
         with torch.no_grad():
-            # Compute average gate values from last forward pass
-            gate_weights = list(self.gate.parameters())
-            return {
+            result = {
                 'temperature': self.temperature.item(),
                 'n_params': sum(p.numel() for p in self.parameters()),
             }
+            if self._last_alpha is not None:
+                mean_alpha = self._last_alpha.mean(dim=0)  # (n_genes,)
+                result['mean_gate'] = mean_alpha.mean().item()
+                result['gate_per_gene'] = mean_alpha.cpu().numpy()
+            else:
+                result['mean_gate'] = None
+                result['gate_per_gene'] = None
+            return result
 
 
 class HybridModelBuilder:
