@@ -21,6 +21,8 @@ import torch
 from typing import Dict, List, Optional, Tuple, Set
 from collections import defaultdict
 
+from src.data.contracts import DEFAULT_CONTROL_LABEL
+
 
 def load_string_edges(gene_names: List[str],
                       string_file: Optional[str] = None,
@@ -222,7 +224,7 @@ def build_perturbation_target_edges(gene_names: List[str],
 def build_causal_edges(expression_matrix: np.ndarray,
                        perturbation_labels: np.ndarray,
                        gene_names: List[str],
-                       control_label: str = 'CONTROL',
+                       control_label: str = DEFAULT_CONTROL_LABEL,
                        p_threshold: float = 0.05,
                        lfc_threshold: float = 0.5,
                        top_k_targets: int = 20) -> Tuple[List[Tuple[int, int]], List[float]]:
@@ -319,10 +321,11 @@ def build_grn_edges(gene_names: List[str],
                     kegg_file: Optional[str] = None,
                     perturbation_targets: Optional[Dict[str, List[str]]] = None,
                     perturbation_labels: Optional[np.ndarray] = None,
-                    control_label: str = 'CONTROL',
+                    control_label: str = DEFAULT_CONTROL_LABEL,
                     coexpression_top_k: int = 10,
                     string_threshold: int = 700,
-                    max_edges: int = 50000) -> Tuple[torch.Tensor, torch.Tensor]:
+                    max_edges: int = 50000,
+                    allow_random_fallback: bool = False) -> Tuple[torch.Tensor, torch.Tensor]:
     """
     Build unified GRN edge_index from multiple biological sources.
     
@@ -344,7 +347,7 @@ def build_grn_edges(gene_names: List[str],
         edge_weights: (n_edges,) FloatTensor
     """
     if sources is None:
-        sources = ["coexpression", "random_regulatory"]
+        sources = ["coexpression"]
     
     all_edges = []
     all_weights = []
@@ -385,8 +388,12 @@ def build_grn_edges(gene_names: List[str],
         all_weights.extend(w)
     
     if not all_edges:
-        # Fallback: random sparse graph
-        print("[GRN] No edges from any source, generating random sparse graph")
+        if not allow_random_fallback:
+            raise ValueError(
+                "No GRN edges were built. Provide a real edge source or pass "
+                "allow_random_fallback=True for debug-only smoke tests."
+            )
+        print("[GRN] No edges from any source, generating debug-only random sparse graph")
         all_edges, all_weights = _generate_random_regulatory(n_genes)
     
     # Deduplicate edges (keep max weight for duplicates)

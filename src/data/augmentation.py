@@ -16,6 +16,13 @@ import anndata as ad
 import pandas as pd
 from typing import Optional
 
+from src.data.contracts import (
+    DEFAULT_CONTROL_COL,
+    DEFAULT_CONTROL_LABEL,
+    DEFAULT_PERT_COL,
+    control_mask_for_anndata,
+)
+
 
 def add_gaussian_noise(X: np.ndarray, noise_std: float = 0.1,
                        seed: int = None) -> np.ndarray:
@@ -82,9 +89,9 @@ def augment_perturbation_data(adata: ad.AnnData,
                               noise_std: float = 0.1,
                               mixup_alpha: float = 0.4,
                               seed: int = 42,
-                              control_label: str = "CONTROL",
-                              pert_col: str = "perturbation",
-                              control_col: str = "is_control") -> ad.AnnData:
+                              control_label: str = DEFAULT_CONTROL_LABEL,
+                              pert_col: str = DEFAULT_PERT_COL,
+                              control_col: Optional[str] = DEFAULT_CONTROL_COL) -> ad.AnnData:
     """
     Augment training data to increase sample size.
     
@@ -110,7 +117,12 @@ def augment_perturbation_data(adata: ad.AnnData,
     augmented_obs = []
     
     # Keep all control cells unchanged
-    control_mask = adata.obs[control_col].values.astype(bool)
+    control_mask = control_mask_for_anndata(
+        adata,
+        pert_col=pert_col,
+        control_col=control_col,
+        control_label=control_label,
+    )
     control_X = adata[control_mask].X
     if hasattr(control_X, 'toarray'):
         control_X = control_X.toarray()
@@ -118,12 +130,14 @@ def augment_perturbation_data(adata: ad.AnnData,
     
     augmented_X.append(control_X)
     for i in range(control_X.shape[0]):
-        augmented_obs.append({
+        row = {
             pert_col: control_label,
-            control_col: True,
             'augmented': False,
             'aug_type': 'original',
-        })
+        }
+        if control_col:
+            row[control_col] = True
+        augmented_obs.append(row)
     
     # Augment each perturbation
     perturbations = [p for p in adata.obs[pert_col].unique() if p != control_label]
@@ -165,12 +179,14 @@ def augment_perturbation_data(adata: ad.AnnData,
             
             augmented_X.append(aug_X)
             for _ in range(aug_X.shape[0]):
-                augmented_obs.append({
+                row = {
                     pert_col: pert,
-                    control_col: False,
                     'augmented': is_aug,
                     'aug_type': aug_type,
-                })
+                }
+                if control_col:
+                    row[control_col] = False
+                augmented_obs.append(row)
     
     # Combine
     X_combined = np.vstack(augmented_X)

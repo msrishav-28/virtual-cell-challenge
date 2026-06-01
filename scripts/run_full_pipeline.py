@@ -26,13 +26,21 @@ from src.models.ensemble import NumpyEnsemble, optimize_ensemble_weights
 from src.models.pretrained_embeddings import generate_random_embeddings, save_embeddings
 from src.training.loss import CompositeLoss
 from src.data.mock_data import generate_mock_anndata
+from src.data.contracts import (
+    DEFAULT_CONTROL_COL,
+    DEFAULT_CONTROL_LABEL,
+    DEFAULT_PERT_COL,
+    control_mask_for_anndata,
+    mask_for_perturbations,
+    validate_anndata_contract,
+)
 from src.data.dataset import create_dataloaders
 from src.evaluation.metrics import evaluate_perturbations
 from src.utils.seed import set_seed
 
 
 def train_foundation_model(train_loader, val_loader, n_genes, n_perts,
-                           device, args):
+                           device, args, pert_to_id, gene_names, split):
     """Train the foundation model adapter."""
     print("\n" + "="*60)
     print("  TRAINING FOUNDATION MODEL")
@@ -110,11 +118,21 @@ def train_foundation_model(train_loader, val_loader, n_genes, n_perts,
                 'model_state_dict': model.state_dict(),
                 'val_loss': best_val_loss,
                 'epoch': epoch,
+                'pert_to_id': dict(pert_to_id),
+                'gene_names': list(gene_names),
+                'feature_gene_names': list(gene_names),
+                'output_gene_names': list(gene_names),
+                'split': split.to_dict(),
                 'config': {
+                    'model_type': 'foundation',
                     'backbone': args.backbone,
                     'n_genes': n_genes,
                     'n_perturbations': n_perts,
+                    'model_n_perturbations': n_perts + 1,
                     'd_model': args.d_model,
+                    'control_label': args.control_label,
+                    'pert_col': args.pert_col,
+                    'control_col': args.control_col,
                 },
             }, os.path.join(args.checkpoint_dir, 'best_foundation.pt'))
     
@@ -123,11 +141,20 @@ def train_foundation_model(train_loader, val_loader, n_genes, n_perts,
 
 
 def generate_neural_predictions(model, adata, device, pert_to_id,
-                                 n_cells_per_pert=50):
+                                 n_cells_per_pert=50, test_perts=None,
+                                 n_model_perturbations=None,
+                                 pert_col=DEFAULT_PERT_COL,
+                                 control_col=DEFAULT_CONTROL_COL,
+                                 control_label=DEFAULT_CONTROL_LABEL):
     """Generate per-perturbation predictions from trained neural model."""
     model.eval()
     
-    control_mask = adata.obs['is_control'].values.astype(bool)
+    control_mask = control_mask_for_anndata(
+        adata,
+        pert_col=pert_col,
+        control_col=control_col,
+        control_label=control_label,
+    )
     control_X = adata[control_mask].X
     if hasattr(control_X, 'toarray'):
         control_X = control_X.toarray()
@@ -135,14 +162,18 @@ def generate_neural_predictions(model, adata, device, pert_to_id,
     
     control_tensor = torch.tensor(control_mean, dtype=torch.float32).to(device)
     
-    perts = sorted([p for p in adata.obs['perturbation'].unique() if p != 'CONTROL'])
+    if test_perts is None:
+        perts = sorted([p for p in adata.obs[pert_col].astype(str).unique() if p != control_label])
+    else:
+        perts = sorted(test_perts)
+    unknown_id = len(pert_to_id)
+    if n_model_perturbations is not None and unknown_id >= n_model_perturbations:
+        raise RuntimeError("Model has no reserved unknown perturbation embedding")
     
     predictions = {}
     with torch.no_grad():
         for pert in perts:
-            if pert not in pert_to_id:
-                continue  # Skip perts not seen during training
-            pert_id = pert_to_id[pert]
+            pert_id = pert_to_id.get(pert, unknown_id)
             control_batch = control_tensor.unsqueeze(0).repeat(n_cells_per_pert, 1)
             pert_batch = torch.tensor([pert_id] * n_cells_per_pert, dtype=torch.long).to(device)
             
@@ -156,6 +187,18 @@ def generate_neural_predictions(model, adata, device, pert_to_id,
 def main():
     parser = argparse.ArgumentParser(description="VCC Full Pipeline")
     parser.add_argument('--data_path', type=str, default=None)
+    parser.add_argument('--use_mock_data', action='store_true',
+                        help='Explicitly opt into generated mock data for smoke tests')
+    parser.add_argument('--allow_approx_metrics', action='store_true',
+                        help='Use non-official local metrics when Cell-Eval is unavailable')
+    parser.add_argument('--pert_col', type=str, default=DEFAULT_PERT_COL,
+                        help='obs column containing perturbation/target labels')
+    parser.add_argument('--control_col', type=str, default=DEFAULT_CONTROL_COL,
+                        help='Optional obs boolean control column for legacy data')
+    parser.add_argument('--control_label', type=str, default=DEFAULT_CONTROL_LABEL,
+                        help='Control perturbation label')
+    parser.add_argument('--preload_data', action='store_true',
+                        help='Load perturbed rows into memory; use only for tiny smoke data')
     parser.add_argument('--epochs', type=int, default=10)
     parser.add_argument('--batch_size', type=int, default=32)
     parser.add_argument('--lr', type=float, default=1e-4)
@@ -175,7 +218,7 @@ def main():
     os.makedirs('results', exist_ok=True)
     
     print("="*60)
-    print("  VIRTUAL CELL CHALLENGE — FULL PIPELINE")
+    print("  VIRTUAL CELL CHALLENGE - FULL PIPELINE")
     print(f"  Device: {device}")
     print("="*60)
     
@@ -183,47 +226,63 @@ def main():
     if args.data_path and os.path.exists(args.data_path):
         import anndata as ad
         adata = ad.read_h5ad(args.data_path)
-    else:
+    elif args.use_mock_data:
         print("\n[1/5] Generating mock data...")
         adata = generate_mock_anndata(
             n_cells=args.n_cells, n_genes=args.n_genes,
             n_perturbations=args.n_perts, seed=args.seed
         )
+    else:
+        raise ValueError("Provide --data_path or explicitly pass --use_mock_data for a smoke test")
+    validate_anndata_contract(
+        adata,
+        pert_col=args.pert_col,
+        control_col=args.control_col,
+        control_label=args.control_label,
+    )
     
-    print(f"  Data: {adata.shape[0]} cells × {adata.shape[1]} genes")
+    print(f"  Data: {adata.shape[0]} cells x {adata.shape[1]} genes")
     
-    train_loader, val_loader, train_ds = create_dataloaders(
-        adata, batch_size=args.batch_size, delta=True, val_split=0.2, seed=args.seed
+    train_loader, val_loader, train_ds, split = create_dataloaders(
+        adata, batch_size=args.batch_size, delta=True, val_split=0.2,
+        seed=args.seed, return_split=True,
+        pert_col=args.pert_col,
+        control_col=args.control_col,
+        control_label=args.control_label,
+        preload=args.preload_data,
     )
     n_genes = train_ds.n_genes
     n_perts = train_ds.n_perturbations
     
-    # Split perturbations for proper evaluation (no data leakage)
-    rng_split = np.random.RandomState(args.seed)
-    all_perts = adata.obs['perturbation'].unique()
-    non_control = sorted([p for p in all_perts if p != 'CONTROL'])
-    rng_split.shuffle(non_control)
-    n_val = max(1, int(len(non_control) * 0.2))
-    val_perts = set(non_control[:n_val])
-    train_perts = set(non_control[n_val:])
-    
-    # Ground truth for evaluation — val perts only
-    control_mask = adata.obs['is_control'].values.astype(bool)
+    # Ground truth for evaluation - val perts only
+    control_mask = control_mask_for_anndata(
+        adata,
+        pert_col=args.pert_col,
+        control_col=args.control_col,
+        control_label=args.control_label,
+    )
     control_X = adata[control_mask].X
     if hasattr(control_X, 'toarray'):
         control_X = control_X.toarray()
     control_expr = np.array(control_X)
     
     gt_dict = {}
-    test_perts = sorted(val_perts)
+    test_perts = sorted(split.val_perturbations)
     for pert in test_perts:
-        X = adata[adata.obs['perturbation'] == pert].X
+        X = adata[adata.obs[args.pert_col].astype(str) == pert].X
         if hasattr(X, 'toarray'):
             X = X.toarray()
         gt_dict[pert] = np.array(X)
     
     # Build train-only adata for baseline fitting (no leakage)
-    train_mask = control_mask | adata.obs['perturbation'].isin(train_perts).values
+    train_mask = mask_for_perturbations(
+        adata,
+        split.train_perturbations,
+        include_control=True,
+        pert_col=args.pert_col,
+        control_col=args.control_col,
+        control_label=args.control_label,
+    )
     train_adata = adata[train_mask].copy()
     
     # ========== 2. BASELINES ==========
@@ -240,18 +299,18 @@ def main():
         cm_preds[pert] = cm.predict([pert], n_cells_per_perturbation=n)
     baseline_predictions['CellMean'] = cm_preds
     
-    # PertSpecific — fit on train only
+    # PertSpecific - fit on train only
     ps = PerturbationSpecificBaseline()
-    ps.fit(train_adata)
+    ps.fit(train_adata, pert_col=args.pert_col, control_col=args.control_col, control_label=args.control_label)
     ps_preds = {}
     for pert in test_perts:
         n = min(50, gt_dict[pert].shape[0])
         ps_preds[pert] = ps.predict([pert], n_cells_per_perturbation=n)
     baseline_predictions['PertSpecific'] = ps_preds
     
-    # LinearReg — fit on train only
+    # LinearReg - fit on train only
     lr_model = LinearRegressionBaseline()
-    lr_model.fit(train_adata)
+    lr_model.fit(train_adata, pert_col=args.pert_col, control_col=args.control_col, control_label=args.control_label)
     lr_preds = {}
     for pert in test_perts:
         n = min(50, gt_dict[pert].shape[0])
@@ -261,7 +320,16 @@ def main():
     # Evaluate baselines
     for name, preds in baseline_predictions.items():
         print(f"\n  --- {name} ---")
-        evaluate_perturbations(preds, gt_dict, control_expr)
+        evaluate_perturbations(
+            preds,
+            gt_dict,
+            control_expr,
+            gene_names=list(adata.var_names),
+            evaluator="cell_eval",
+            allow_approximate=args.allow_approx_metrics,
+            pert_col=args.pert_col,
+            control_label=args.control_label,
+        )
     
     # ========== 3. FOUNDATION MODEL ==========
     print("\n[3/5] Training foundation model...")
@@ -275,17 +343,34 @@ def main():
         args.embeddings_path = emb_path
     
     model = train_foundation_model(
-        train_loader, val_loader, n_genes, n_perts, device, args
+        train_loader, val_loader, n_genes, n_perts, device, args,
+        pert_to_id=train_ds.pert_to_id,
+        gene_names=list(adata.var_names),
+        split=split,
     )
     
     # Generate neural predictions
     neural_preds = generate_neural_predictions(model, adata, device,
                                                 pert_to_id=train_ds.pert_to_id,
-                                                n_cells_per_pert=50)
+                                                n_cells_per_pert=50,
+                                                test_perts=test_perts,
+                                                n_model_perturbations=n_perts + 1,
+                                                pert_col=args.pert_col,
+                                                control_col=args.control_col,
+                                                control_label=args.control_label)
     baseline_predictions['Foundation'] = neural_preds
     
     print("\n  --- Foundation Model ---")
-    evaluate_perturbations(neural_preds, gt_dict, control_expr)
+    evaluate_perturbations(
+        neural_preds,
+        gt_dict,
+        control_expr,
+        gene_names=list(adata.var_names),
+        evaluator="cell_eval",
+        allow_approximate=args.allow_approx_metrics,
+        pert_col=args.pert_col,
+        control_label=args.control_label,
+    )
     
     # ========== 4. ENSEMBLE ==========
     print("\n[4/5] Optimizing ensemble...")
@@ -298,8 +383,17 @@ def main():
     ensemble_preds = ensemble.predict_perturbations(baseline_predictions)
     
     print("\n  --- Ensemble ---")
-    ensemble_results = evaluate_perturbations(ensemble_preds, gt_dict, control_expr,
-                                               save_path='results/ensemble_results.json')
+    ensemble_results = evaluate_perturbations(
+        ensemble_preds,
+        gt_dict,
+        control_expr,
+        gene_names=list(adata.var_names),
+        evaluator="cell_eval",
+        allow_approximate=args.allow_approx_metrics,
+        save_path='results/ensemble_results.json',
+        pert_col=args.pert_col,
+        control_label=args.control_label,
+    )
     
     ensemble.save('results/ensemble_config.json')
     
@@ -308,10 +402,13 @@ def main():
     print("="*60)
     print("  FINAL RESULTS")
     print("="*60)
-    print(f"  Ensemble MAE:  {ensemble_results['global']['mae']:.4f}")
-    print(f"  Ensemble DES:  {ensemble_results['global']['des']:.4f}")
-    print(f"  Ensemble PDS:  {ensemble_results['global']['pds']:.4f}")
-    print(f"  Overall Score: {ensemble_results['overall_score']:.4f}")
+    if "global" in ensemble_results:
+        print(f"  Ensemble MAE:  {ensemble_results['global']['mae']:.4f}")
+        print(f"  Ensemble DES:  {ensemble_results['global']['des']:.4f}")
+        print(f"  Ensemble PDS:  {ensemble_results['global']['pds']:.4f}")
+        print(f"  Overall Score: {ensemble_results['overall_score']:.4f}")
+    else:
+        print("  Ensemble metrics written from Cell-Eval aggregate results.")
     print("="*60)
     
     # Save final summary

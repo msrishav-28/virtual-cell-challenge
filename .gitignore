@@ -22,6 +22,7 @@ wheels/
 *.egg
 
 # Data and Models
+competition_support_set/
 data/raw/
 data/processed/
 *.h5ad

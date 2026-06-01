@@ -30,7 +30,15 @@ from src.models.transformer import PerturbationTransformer
 from src.models.gnn import BiologicalGNN
 from src.training.loss import CompositeLoss
 from src.data.mock_data import generate_mock_anndata
-from src.data.dataset import DeltaLearningDataset, PerturbationDataset, create_dataloaders
+from src.data.contracts import (
+    DEFAULT_CONTROL_COL,
+    DEFAULT_CONTROL_LABEL,
+    DEFAULT_PERT_COL,
+    control_mask_for_anndata,
+    mask_for_perturbations,
+    validate_anndata_contract,
+)
+from src.data.dataset import create_dataloaders
 from src.data.augmentation import augment_perturbation_data
 from src.utils.seed import set_seed
 from src.utils.config import VCCConfig
@@ -62,7 +70,7 @@ def train_one_epoch(model, loader, optimizer, criterion, device, epoch,
         optimizer.zero_grad(set_to_none=True)  # More efficient than zero_grad()
         
         # Forward pass with optional AMP
-        with autocast(device_type='cuda', enabled=use_amp):
+        with autocast(enabled=use_amp):
             if return_embeddings:
                 pred, embeddings = model(expr, pert_idx)
             else:
@@ -191,7 +199,17 @@ def main():
                         help="GRN edge source for GNN: 'coexpression' or 'causal' (RENGE-style)")
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--data_path', type=str, default=None,
-                        help="Path to .h5ad file (uses mock data if not provided)")
+                        help="Path to .h5ad file")
+    parser.add_argument('--use_mock_data', action='store_true',
+                        help="Explicitly opt into generated mock data for smoke tests")
+    parser.add_argument('--pert_col', type=str, default=DEFAULT_PERT_COL,
+                        help="obs column containing perturbation/target labels")
+    parser.add_argument('--control_col', type=str, default=DEFAULT_CONTROL_COL,
+                        help="Optional obs boolean control column for legacy data")
+    parser.add_argument('--control_label', type=str, default=DEFAULT_CONTROL_LABEL,
+                        help="Control perturbation label")
+    parser.add_argument('--preload_data', action='store_true',
+                        help="Load perturbed rows into memory; use only for tiny smoke data")
     parser.add_argument('--checkpoint_dir', type=str, default='checkpoints')
     parser.add_argument('--use_embeddings', action='store_true',
                         help="Enable discrimination loss with model embeddings")
@@ -224,23 +242,40 @@ def main():
         import anndata as ad
         print(f"Loading data from {args.data_path}...")
         adata = ad.read_h5ad(args.data_path)
-    else:
-        print("No data path provided, generating mock data...")
+    elif args.use_mock_data:
+        print("No data path provided; generating mock data because --use_mock_data was set...")
         adata = generate_mock_anndata(
             n_cells=800, n_genes=500, n_perturbations=15, seed=args.seed
         )
+    else:
+        raise ValueError("Provide --data_path or explicitly pass --use_mock_data for a smoke test")
+    validate_anndata_contract(
+        adata,
+        pert_col=args.pert_col,
+        control_col=args.control_col,
+        control_label=args.control_label,
+    )
     
     # Optional augmentation
     if args.augment > 1:
         print(f"Augmenting data with factor={args.augment}...")
         adata = augment_perturbation_data(
-            adata, augmentation_factor=args.augment, seed=args.seed
+            adata,
+            augmentation_factor=args.augment,
+            seed=args.seed,
+            pert_col=args.pert_col,
+            control_col=args.control_col,
+            control_label=args.control_label,
         )
     
     # Create dataloaders with delta learning
-    train_loader, val_loader, train_ds = create_dataloaders(
+    train_loader, val_loader, train_ds, split = create_dataloaders(
         adata, batch_size=args.batch_size, delta=True,
-        val_split=0.2, seed=args.seed
+        val_split=0.2, seed=args.seed, return_split=True,
+        pert_col=args.pert_col,
+        control_col=args.control_col,
+        control_label=args.control_label,
+        preload=args.preload_data,
     )
     
     n_genes = train_ds.n_genes
@@ -263,31 +298,47 @@ def main():
     elif args.model == 'gnn':
         # Build real GRN edges from training data
         from src.data.biological_knowledge import build_grn_edges
-        control_mask = adata.obs['is_control'].values.astype(bool)
-        control_X = adata[control_mask].X
+        edge_train_mask = mask_for_perturbations(
+            adata,
+            split.train_perturbations,
+            include_control=True,
+            pert_col=args.pert_col,
+            control_col=args.control_col,
+            control_label=args.control_label,
+        )
+        edge_adata = adata[edge_train_mask].copy()
+        control_mask = control_mask_for_anndata(
+            edge_adata,
+            pert_col=args.pert_col,
+            control_col=args.control_col,
+            control_label=args.control_label,
+        )
+        control_X = edge_adata[control_mask].X
         if hasattr(control_X, 'toarray'):
             control_X = control_X.toarray()
         control_X = np.array(control_X, dtype=np.float32)
         
         if args.edge_source == 'causal':
             # RENGE-style: use perturbation knockdowns to infer directed edges
-            full_X = adata.X
+            full_X = edge_adata.X
             if hasattr(full_X, 'toarray'):
                 full_X = full_X.toarray()
             full_X = np.array(full_X, dtype=np.float32)
-            pert_labels = adata.obs['perturbation'].values
+            pert_labels = edge_adata.obs[args.pert_col].astype(str).values
             edge_index, edge_weights = build_grn_edges(
-                gene_names=list(adata.var_names),
+                gene_names=list(edge_adata.var_names),
                 sources=["causal"],
                 expression_matrix=full_X,
                 perturbation_labels=pert_labels,
+                control_label=args.control_label,
                 max_edges=100000,
             )
         else:
             edge_index, edge_weights = build_grn_edges(
-                gene_names=list(adata.var_names),
+                gene_names=list(edge_adata.var_names),
                 sources=["coexpression"],
                 expression_matrix=control_X,
+                control_label=args.control_label,
                 coexpression_top_k=15,
                 max_edges=100000,
             )
@@ -400,13 +451,21 @@ def main():
                 'pert_to_id': train_ds.pert_to_id,
                 'gene_names': list(adata.var_names),
                 'edge_index': edge_index.cpu() if args.model == 'gnn' else None,
+                'feature_gene_names': list(adata.var_names),
+                'output_gene_names': list(adata.var_names),
+                'split': split.to_dict(),
                 'config': {
                     'model_type': args.model,
                     'n_genes': n_genes,
                     'n_perturbations': n_perts,
+                    'model_n_perturbations': n_perts + 1,
+                    'control_label': args.control_label,
+                    'pert_col': args.pert_col,
+                    'control_col': args.control_col,
+                    'edge_source': args.edge_source if args.model == 'gnn' else None,
                 },
             }, checkpoint_path)
-            print(f"  ✓ Saved best model (val_loss={best_val_loss:.4f})")
+            print(f"  OK: Saved best model (val_loss={best_val_loss:.4f})")
         else:
             patience_counter += 1
             if patience_counter >= 10:

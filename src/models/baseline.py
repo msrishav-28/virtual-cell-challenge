@@ -15,8 +15,35 @@ import numpy as np
 from sklearn.neighbors import NearestNeighbors
 from sklearn.linear_model import Ridge
 import anndata as ad
-import pandas as pd
 from typing import Dict, List, Optional
+
+from src.data.contracts import (
+    DEFAULT_CONTROL_COL,
+    DEFAULT_CONTROL_LABEL,
+    DEFAULT_PERT_COL,
+    control_mask_for_anndata,
+)
+
+
+def _matrix_rows_to_dense_float32(matrix, rows) -> np.ndarray:
+    chunk = matrix[rows]
+    if hasattr(chunk, "toarray"):
+        chunk = chunk.toarray()
+    arr = np.asarray(chunk, dtype=np.float32)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    return arr
+
+
+def _mean_rows(matrix, rows: np.ndarray, n_vars: int, *, chunk_size: int = 512) -> np.ndarray:
+    rows = np.asarray(rows, dtype=np.int64)
+    if rows.size == 0:
+        raise ValueError("Cannot compute a mean over zero rows")
+    total = np.zeros(n_vars, dtype=np.float64)
+    for start in range(0, rows.size, chunk_size):
+        chunk = _matrix_rows_to_dense_float32(matrix, rows[start:start + chunk_size])
+        total += chunk.sum(axis=0, dtype=np.float64)
+    return (total / rows.size).astype(np.float32)
 
 
 class CellMeanBaseline:
@@ -31,10 +58,8 @@ class CellMeanBaseline:
     def fit(self, train_data: ad.AnnData):
         """Compute mean expression of all training data."""
         print("Fitting CellMeanBaseline...")
-        X = train_data.X
-        if hasattr(X, 'toarray'):
-            X = X.toarray()
-        self.mean_expression = np.array(X.mean(axis=0)).flatten()
+        rows = np.arange(train_data.n_obs)
+        self.mean_expression = _mean_rows(train_data.X, rows, train_data.n_vars)
         print(f"  Mean expression range: [{self.mean_expression.min():.3f}, {self.mean_expression.max():.3f}]")
     
     def predict(self, perturbation_ids: List[str], n_cells_per_perturbation: int = 100) -> np.ndarray:
@@ -64,27 +89,37 @@ class PerturbationSpecificBaseline:
         self.perturbation_effects = {}
         self.global_mean_effect = None
     
-    def fit(self, train_data: ad.AnnData, control_label: str = "CONTROL"):
+    def fit(self, train_data: ad.AnnData,
+            control_label: str = DEFAULT_CONTROL_LABEL,
+            pert_col: str = DEFAULT_PERT_COL,
+            control_col: Optional[str] = DEFAULT_CONTROL_COL):
         print("Fitting PerturbationSpecificBaseline...")
         
         # Control mean
-        control_cells = train_data[train_data.obs['is_control'].values.astype(bool)]
-        X_ctrl = control_cells.X
-        if hasattr(X_ctrl, 'toarray'):
-            X_ctrl = X_ctrl.toarray()
-        self.control_mean = np.array(X_ctrl.mean(axis=0)).flatten()
+        control_mask = control_mask_for_anndata(
+            train_data,
+            pert_col=pert_col,
+            control_col=control_col,
+            control_label=control_label,
+        )
+        self.control_mean = _mean_rows(
+            train_data.X,
+            np.where(control_mask)[0],
+            train_data.n_vars,
+        )
         
         # Per-perturbation delta effects
         effects = []
-        for pert in train_data.obs['perturbation'].unique():
+        labels = train_data.obs[pert_col].astype(str).to_numpy()
+        for pert in sorted(set(labels)):
             if pert == control_label:
                 continue
-            
-            pert_cells = train_data[train_data.obs['perturbation'] == pert]
-            X_pert = pert_cells.X
-            if hasattr(X_pert, 'toarray'):
-                X_pert = X_pert.toarray()
-            pert_mean = np.array(X_pert.mean(axis=0)).flatten()
+
+            pert_mean = _mean_rows(
+                train_data.X,
+                np.where(labels == pert)[0],
+                train_data.n_vars,
+            )
             
             effect = pert_mean - self.control_mean
             self.perturbation_effects[pert] = effect
@@ -136,7 +171,9 @@ class KNNPerturbationPredictor:
         self.train_effects = {}
     
     def fit(self, train_data: ad.AnnData, external_features_dict: Dict[str, np.ndarray],
-            control_label: str = "CONTROL"):
+            control_label: str = DEFAULT_CONTROL_LABEL,
+            pert_col: str = DEFAULT_PERT_COL,
+            control_col: Optional[str] = DEFAULT_CONTROL_COL):
         """
         Args:
             train_data: AnnData with training cells
@@ -145,11 +182,17 @@ class KNNPerturbationPredictor:
         print("Fitting KNNPerturbationPredictor...")
         
         # Control mean
-        control_cells = train_data[train_data.obs['is_control'].values.astype(bool)]
-        X_ctrl = control_cells.X
-        if hasattr(X_ctrl, 'toarray'):
-            X_ctrl = X_ctrl.toarray()
-        self.control_mean = np.array(X_ctrl.mean(axis=0)).flatten()
+        control_mask = control_mask_for_anndata(
+            train_data,
+            pert_col=pert_col,
+            control_col=control_col,
+            control_label=control_label,
+        )
+        self.control_mean = _mean_rows(
+            train_data.X,
+            np.where(control_mask)[0],
+            train_data.n_vars,
+        )
         
         # Build KNN on external features
         self.perturbation_ids = list(external_features_dict.keys())
@@ -162,14 +205,15 @@ class KNNPerturbationPredictor:
         self.nn_model.fit(features_matrix)
         
         # Pre-compute training effects
-        for pert in train_data.obs['perturbation'].unique():
+        labels = train_data.obs[pert_col].astype(str).to_numpy()
+        for pert in sorted(set(labels)):
             if pert == control_label:
                 continue
-            pert_cells = train_data[train_data.obs['perturbation'] == pert]
-            X_pert = pert_cells.X
-            if hasattr(X_pert, 'toarray'):
-                X_pert = X_pert.toarray()
-            pm = np.array(X_pert.mean(axis=0)).flatten()
+            pm = _mean_rows(
+                train_data.X,
+                np.where(labels == pert)[0],
+                train_data.n_vars,
+            )
             self.train_effects[pert] = pm - self.control_mean
         
         print(f"  KNN fitted with k={actual_k}, {len(self.perturbation_ids)} perturbations")
@@ -218,30 +262,38 @@ class LinearRegressionBaseline:
         self.control_mean = None
         self.pert_to_idx = {}
     
-    def fit(self, train_data: ad.AnnData, control_label: str = "CONTROL"):
+    def fit(self, train_data: ad.AnnData,
+            control_label: str = DEFAULT_CONTROL_LABEL,
+            pert_col: str = DEFAULT_PERT_COL,
+            control_col: Optional[str] = DEFAULT_CONTROL_COL):
         print("Fitting LinearRegressionBaseline...")
         
         # Control mean
-        control_cells = train_data[train_data.obs['is_control'].values.astype(bool)]
-        X_ctrl = control_cells.X
-        if hasattr(X_ctrl, 'toarray'):
-            X_ctrl = X_ctrl.toarray()
-        self.control_mean = np.array(X_ctrl.mean(axis=0)).flatten()
+        control_mask = control_mask_for_anndata(
+            train_data,
+            pert_col=pert_col,
+            control_col=control_col,
+            control_label=control_label,
+        )
+        self.control_mean = _mean_rows(
+            train_data.X,
+            np.where(control_mask)[0],
+            train_data.n_vars,
+        )
         
         # Build one-hot encoding for perturbations
-        perts = sorted([p for p in train_data.obs['perturbation'].unique() if p != control_label])
+        labels = train_data.obs[pert_col].astype(str).to_numpy()
+        perts = sorted([p for p in set(labels) if p != control_label])
         self.pert_to_idx = {p: i for i, p in enumerate(perts)}
         n_perts = len(perts)
         
         # Collect perturbed cells
-        perturbed = train_data[~train_data.obs['is_control'].values.astype(bool)]
-        X_pert = perturbed.X
-        if hasattr(X_pert, 'toarray'):
-            X_pert = X_pert.toarray()
+        perturbed_rows = np.where(~control_mask)[0]
+        X_pert = _matrix_rows_to_dense_float32(train_data.X, perturbed_rows)
         
         # Build feature matrix (one-hot perturbation)
-        features = np.zeros((len(perturbed), n_perts), dtype=np.float32)
-        for i, pert in enumerate(perturbed.obs['perturbation'].values):
+        features = np.zeros((len(perturbed_rows), n_perts), dtype=np.float32)
+        for i, pert in enumerate(labels[perturbed_rows]):
             if pert in self.pert_to_idx:
                 features[i, self.pert_to_idx[pert]] = 1.0
         

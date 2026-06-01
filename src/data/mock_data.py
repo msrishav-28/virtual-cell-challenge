@@ -40,7 +40,8 @@ def generate_mock_anndata(n_cells: int = 500, n_genes: int = 1000,
         seed: Random seed
         
     Returns:
-        AnnData object with .obs['perturbation'], .obs['is_control']
+        AnnData object with official .obs['target_gene'] plus legacy
+        .obs['perturbation']/.obs['is_control'] compatibility columns.
     """
     rng = np.random.RandomState(seed)
     
@@ -64,10 +65,11 @@ def generate_mock_anndata(n_cells: int = 500, n_genes: int = 1000,
     n_control = max(10, int(n_cells * control_fraction))
     n_perturbed = n_cells - n_control
     
-    pert_names = ['CONTROL'] + [f'GENE_{i}' for i in range(1, n_perturbations + 1)]
+    control_label = "non-targeting"
+    pert_names = [control_label] + [f'GENE_{i}' for i in range(1, n_perturbations + 1)]
     
     # Assign control cells
-    assignments = ['CONTROL'] * n_control
+    assignments = [control_label] * n_control
     
     # Distribute remaining cells across perturbations
     cells_per_pert = n_perturbed // n_perturbations
@@ -100,8 +102,11 @@ def generate_mock_anndata(n_cells: int = 500, n_genes: int = 1000,
     
     # --- 5. Build AnnData ---
     obs = pd.DataFrame({
+        'target_gene': assignments,
+        'cell_type': ['mock_h1'] * n_cells,
+        'batch_var': ['mock_batch'] * n_cells,
         'perturbation': assignments,
-        'is_control': [a == 'CONTROL' for a in assignments],
+        'is_control': [a == control_label for a in assignments],
         'n_counts': X.sum(axis=1),
     }, index=[f"cell_{i}" for i in range(n_cells)])
     
@@ -115,7 +120,7 @@ def generate_mock_anndata(n_cells: int = 500, n_genes: int = 1000,
     adata = ad.AnnData(X=X_sparse, obs=obs, var=var)
     
     # Summary
-    n_actual_perts = len([p for p in adata.obs['perturbation'].unique() if p != 'CONTROL'])
+    n_actual_perts = len([p for p in adata.obs['target_gene'].unique() if p != control_label])
     print(f"[MockData] Generated: {n_cells} cells, {n_genes} genes, "
           f"{n_actual_perts} perturbations, {n_control} controls")
     

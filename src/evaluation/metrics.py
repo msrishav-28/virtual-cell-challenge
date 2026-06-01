@@ -12,10 +12,19 @@ Overall Score = mean of relative improvements over baseline for each metric.
 import numpy as np
 from scipy import stats
 from sklearn.neighbors import NearestNeighbors
-from typing import Dict, Tuple, Optional
+from typing import Dict, Tuple, Optional, Sequence
 import json
 import os
 import warnings
+
+import anndata as ad
+import pandas as pd
+
+from src.data.contracts import DEFAULT_CONTROL_LABEL, DEFAULT_PERT_COL
+
+
+class CellEvalUnavailableError(RuntimeError):
+    """Raised when official Cell-Eval metrics are requested but unavailable."""
 
 
 def compute_mae(y_true: np.ndarray, y_pred: np.ndarray) -> float:
@@ -210,15 +219,127 @@ def compute_overall_score(des: float, pds: float, mae: float,
     return (d_imp + p_imp + m_imp) / 3.0
 
 
-def evaluate_perturbations(predictions_dict: Dict[str, np.ndarray],
-                           ground_truth_dict: Dict[str, np.ndarray],
-                           control_expr: np.ndarray,
-                           top_n_des: int = 50,
-                           k_pds: int = 5,
-                           des_base: float = 0.105,
-                           pds_base: float = 0.514,
-                           mae_base: float = 0.264,
-                           save_path: Optional[str] = None) -> Dict:
+def _to_plain_result(value):
+    """Convert common Cell-Eval result containers to JSON-friendly objects."""
+    if hasattr(value, "to_dict"):
+        return value.to_dict(orient="records") if hasattr(value, "columns") else value.to_dict()
+    if isinstance(value, dict):
+        return {k: _to_plain_result(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_to_plain_result(v) for v in value]
+    if isinstance(value, np.ndarray):
+        return value.tolist()
+    if isinstance(value, (np.floating, np.integer)):
+        return value.item()
+    return value
+
+
+def _anndata_from_prediction_dict(
+    data_by_perturbation: Dict[str, np.ndarray],
+    control_expr: np.ndarray,
+    *,
+    gene_names: Optional[Sequence[str]] = None,
+    pert_col: str = DEFAULT_PERT_COL,
+    control_label: str = DEFAULT_CONTROL_LABEL,
+) -> ad.AnnData:
+    """Build a minimal AnnData object for Cell-Eval from per-perturbation arrays."""
+    arrays = []
+    obs_rows = []
+    ctrl = np.asarray(control_expr)
+    if ctrl.ndim == 1:
+        ctrl = ctrl.reshape(1, -1)
+    arrays.append(ctrl.astype(np.float32, copy=False))
+    obs_rows.extend({pert_col: control_label, "is_control": True} for _ in range(ctrl.shape[0]))
+
+    for pert in sorted(data_by_perturbation):
+        arr = np.asarray(data_by_perturbation[pert])
+        if arr.ndim == 1:
+            arr = arr.reshape(1, -1)
+        arrays.append(arr.astype(np.float32, copy=False))
+        obs_rows.extend({pert_col: pert, "is_control": False} for _ in range(arr.shape[0]))
+
+    X = np.vstack(arrays)
+    if gene_names is None:
+        gene_names = [f"gene_{i}" for i in range(X.shape[1])]
+    var = pd.DataFrame(index=list(gene_names))
+    obs = pd.DataFrame(obs_rows)
+    return ad.AnnData(X=X, obs=obs, var=var)
+
+
+def evaluate_perturbations_cell_eval(
+    predictions_dict: Dict[str, np.ndarray],
+    ground_truth_dict: Dict[str, np.ndarray],
+    control_expr: np.ndarray,
+    *,
+    gene_names: Optional[Sequence[str]] = None,
+    pert_col: str = DEFAULT_PERT_COL,
+    control_label: str = DEFAULT_CONTROL_LABEL,
+    num_threads: int = 1,
+    profile: str = "vcc",
+) -> Dict:
+    """
+    Evaluate with Arc's Cell-Eval package.
+
+    This is the authoritative path for VCC-compatible DES/PDS/MAE. The custom
+    metric functions in this file are retained only for local diagnostics.
+    """
+    try:
+        from cell_eval import MetricsEvaluator
+    except ImportError as exc:
+        raise CellEvalUnavailableError(
+            "Cell-Eval is required for official-compatible VCC evaluation. "
+            "Install `cell-eval` and rerun, or explicitly pass "
+            "allow_approximate=True for local diagnostics only."
+        ) from exc
+
+    adata_pred = _anndata_from_prediction_dict(
+        predictions_dict,
+        control_expr,
+        gene_names=gene_names,
+        pert_col=pert_col,
+        control_label=control_label,
+    )
+    adata_real = _anndata_from_prediction_dict(
+        ground_truth_dict,
+        control_expr,
+        gene_names=gene_names,
+        pert_col=pert_col,
+        control_label=control_label,
+    )
+
+    evaluator_kwargs = {
+        "adata_pred": adata_pred,
+        "adata_real": adata_real,
+        "control_pert": control_label,
+        "pert_col": pert_col,
+        "num_threads": num_threads,
+    }
+    if profile:
+        evaluator_kwargs["profile"] = profile
+
+    try:
+        evaluator = MetricsEvaluator(**evaluator_kwargs)
+    except TypeError:
+        evaluator_kwargs.pop("profile", None)
+        evaluator = MetricsEvaluator(**evaluator_kwargs)
+
+    results, agg_results = evaluator.compute()
+    return {
+        "source": "cell_eval",
+        "results": _to_plain_result(results),
+        "agg_results": _to_plain_result(agg_results),
+    }
+
+
+def _evaluate_perturbations_approx(predictions_dict: Dict[str, np.ndarray],
+                                   ground_truth_dict: Dict[str, np.ndarray],
+                                   control_expr: np.ndarray,
+                                   top_n_des: int = 50,
+                                   k_pds: int = 5,
+                                   des_base: float = 0.105,
+                                   pds_base: float = 0.514,
+                                   mae_base: float = 0.264,
+                                   save_path: Optional[str] = None) -> Dict:
     """
     Comprehensive evaluation function computing all metrics.
     
@@ -299,7 +420,7 @@ def evaluate_perturbations(predictions_dict: Dict[str, np.ndarray],
     print(f"{'='*60}")
     print(f"  MAE:       {global_mae:.4f}  (baseline: {mae_base:.3f})")
     print(f"  WMSE:      {global_wmse:.4f}")
-    print(f"  R²_w(Δ):   {global_r2w:.4f}")
+    print(f"  R2_w(delta): {global_r2w:.4f}")
     print(f"  DES:       {global_des:.4f}  (baseline: {des_base:.3f})")
     print(f"  PDS:       {global_pds:.4f}  (baseline: {pds_base:.3f})")
     print(f"  Overall Score: {overall_score:.4f}")
@@ -307,7 +428,7 @@ def evaluate_perturbations(predictions_dict: Dict[str, np.ndarray],
     
     # Save results
     if save_path:
-        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
         # Convert numpy values for JSON serialization
         serializable = json.loads(json.dumps(results, default=lambda x: float(x) if isinstance(x, (np.floating,)) else x))
         with open(save_path, 'w') as f:
@@ -315,3 +436,69 @@ def evaluate_perturbations(predictions_dict: Dict[str, np.ndarray],
         print(f"Results saved to {save_path}")
     
     return results
+
+
+def evaluate_perturbations(predictions_dict: Dict[str, np.ndarray],
+                           ground_truth_dict: Dict[str, np.ndarray],
+                           control_expr: np.ndarray,
+                           top_n_des: int = 50,
+                           k_pds: int = 5,
+                           des_base: float = 0.105,
+                           pds_base: float = 0.514,
+                           mae_base: float = 0.264,
+                           save_path: Optional[str] = None,
+                           *,
+                           gene_names: Optional[Sequence[str]] = None,
+                           evaluator: str = "cell_eval",
+                           allow_approximate: bool = False,
+                           pert_col: str = DEFAULT_PERT_COL,
+                           control_label: str = DEFAULT_CONTROL_LABEL,
+                           num_threads: int = 1,
+                           profile: str = "vcc") -> Dict:
+    """
+    Evaluate perturbation predictions.
+
+    By default this requires Cell-Eval, which is the authoritative VCC-compatible
+    evaluator. Set allow_approximate=True only for local smoke tests or research
+    diagnostics when official metrics are not available.
+    """
+    if evaluator not in {"cell_eval", "approx"}:
+        raise ValueError("evaluator must be 'cell_eval' or 'approx'")
+
+    if evaluator == "cell_eval":
+        try:
+            results = evaluate_perturbations_cell_eval(
+                predictions_dict,
+                ground_truth_dict,
+                control_expr,
+                gene_names=gene_names,
+                pert_col=pert_col,
+                control_label=control_label,
+                num_threads=num_threads,
+                profile=profile,
+            )
+            if save_path:
+                os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)
+                with open(save_path, "w", encoding="utf-8") as f:
+                    json.dump(results, f, indent=2, default=float)
+            return results
+        except CellEvalUnavailableError:
+            if not allow_approximate:
+                raise
+            warnings.warn(
+                "Falling back to approximate local metrics. These are not "
+                "official-compatible VCC scores.",
+                RuntimeWarning,
+            )
+
+    return _evaluate_perturbations_approx(
+        predictions_dict,
+        ground_truth_dict,
+        control_expr,
+        top_n_des=top_n_des,
+        k_pds=k_pds,
+        des_base=des_base,
+        pds_base=pds_base,
+        mae_base=mae_base,
+        save_path=save_path,
+    )

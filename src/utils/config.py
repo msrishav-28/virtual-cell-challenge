@@ -8,6 +8,8 @@ import torch
 from dataclasses import dataclass, field
 from typing import Optional
 
+from src.data.contracts import DEFAULT_CONTROL_LABEL
+
 
 @dataclass
 class VCCConfig:
@@ -30,7 +32,7 @@ class VCCConfig:
     n_genes: int = 1000          # Number of genes (will be overridden by real data)
     n_perturbations: int = 50    # Number of perturbation types
     n_cells_per_pert: int = 100  # Cells to predict per perturbation for submission
-    control_label: str = "CONTROL"
+    control_label: str = DEFAULT_CONTROL_LABEL
     
     # --- Model Architecture ---
     model_type: str = "transformer"  # "transformer", "gnn", "hybrid"

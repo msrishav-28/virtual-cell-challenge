@@ -24,6 +24,7 @@ from datetime import datetime
 from src.models.foundation_adapter import FoundationModelAdapter
 from src.training.loss import CompositeLoss
 from src.data.mock_data import generate_mock_anndata
+from src.data.contracts import DEFAULT_CONTROL_COL, DEFAULT_CONTROL_LABEL, DEFAULT_PERT_COL
 from src.data.dataset import create_dataloaders
 from src.utils.seed import set_seed
 
@@ -133,7 +134,7 @@ def evaluate_config(config: HyperparamConfig, train_loader, val_loader,
     model = FoundationModelAdapter.from_pretrained(
         backbone_type=config.backbone,
         n_genes=n_genes,
-        n_perturbations=n_perts,
+        n_perturbations=n_perts + 1,
         d_model=config.d_model,
         nhead=config.nhead,
         num_backbone_layers=config.num_layers,
@@ -238,9 +239,13 @@ def run_hyperparameter_search(search_mode: str = "random",
                                n_trials: int = 10,
                                max_epochs_per_trial: int = 5,
                                data_path: str = None,
+                               use_mock_data: bool = False,
                                n_cells: int = 400,
                                n_genes: int = 300,
                                n_perts: int = 10,
+                               pert_col: str = DEFAULT_PERT_COL,
+                               control_col: str = DEFAULT_CONTROL_COL,
+                               control_label: str = DEFAULT_CONTROL_LABEL,
                                seed: int = 42,
                                results_path: str = "results/hp_search.json"):
     """
@@ -254,12 +259,21 @@ def run_hyperparameter_search(search_mode: str = "random",
     if data_path and os.path.exists(data_path):
         import anndata as ad
         adata = ad.read_h5ad(data_path)
-        print(f"[HP Search] Real data: {adata.n_obs} × {adata.n_vars}")
-    else:
-        print("[HP Search] WARNING: Using mock data — results NOT transferable to real data")
+        print(f"[HP Search] Real data: {adata.n_obs} x {adata.n_vars}")
+    elif use_mock_data:
+        print("[HP Search] WARNING: Using mock data - results NOT transferable to real data")
         adata = generate_mock_anndata(n_cells=n_cells, n_genes=n_genes, n_perturbations=n_perts)
+    else:
+        raise ValueError("Provide data_path or explicitly set use_mock_data=True for a smoke test")
     train_loader, val_loader, train_ds = create_dataloaders(
-        adata, batch_size=32, delta=True, val_split=0.2, seed=seed
+        adata,
+        batch_size=32,
+        delta=True,
+        val_split=0.2,
+        seed=seed,
+        pert_col=pert_col,
+        control_col=control_col,
+        control_label=control_label,
     )
     
     n_genes_actual = train_ds.n_genes
@@ -275,7 +289,7 @@ def run_hyperparameter_search(search_mode: str = "random",
     for i, config in enumerate(configs):
         print(f"\n[Trial {i+1}/{len(configs)}] "
               f"lr={config.lr:.1e}, d={config.d_model}, "
-              f"L={config.num_layers}, β={config.beta:.3f}, γ={config.gamma:.3f}")
+              f"L={config.num_layers}, beta={config.beta:.3f}, gamma={config.gamma:.3f}")
         
         try:
             result = evaluate_config(
@@ -284,11 +298,11 @@ def run_hyperparameter_search(search_mode: str = "random",
                 max_epochs=max_epochs_per_trial,
             )
             results.append(result)
-            print(f"  → val_loss={result['best_val_loss']:.4f} "
+            print(f"  -> val_loss={result['best_val_loss']:.4f} "
                   f"({result['training_time_seconds']:.1f}s, "
                   f"{result['n_params']:,} params)")
         except Exception as e:
-            print(f"  → FAILED: {e}")
+            print(f"  -> FAILED: {e}")
             results.append({
                 'config': config.to_dict(),
                 'best_val_loss': float('inf'),
@@ -306,7 +320,7 @@ def run_hyperparameter_search(search_mode: str = "random",
         c = r['config']
         print(f"  #{i+1}: val_loss={r['best_val_loss']:.4f} | "
               f"lr={c['lr']:.1e}, d={c['d_model']}, "
-              f"L={c['num_layers']}, β={c['beta']:.3f}, γ={c['gamma']:.3f}")
+              f"L={c['num_layers']}, beta={c['beta']:.3f}, gamma={c['gamma']:.3f}")
     
     # Save
     os.makedirs(os.path.dirname(results_path) if os.path.dirname(results_path) else '.', exist_ok=True)
@@ -330,7 +344,15 @@ if __name__ == '__main__':
     parser.add_argument('--epochs', type=int, default=5)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--data_path', type=str, default=None,
-                        help='Path to .h5ad file (uses mock data if not provided)')
+                        help='Path to .h5ad file')
+    parser.add_argument('--use_mock_data', action='store_true',
+                        help='Explicitly opt into generated mock data for smoke tests')
+    parser.add_argument('--pert_col', type=str, default=DEFAULT_PERT_COL,
+                        help='obs column containing perturbation/target labels')
+    parser.add_argument('--control_col', type=str, default=DEFAULT_CONTROL_COL,
+                        help='Optional obs boolean control column for legacy data')
+    parser.add_argument('--control_label', type=str, default=DEFAULT_CONTROL_LABEL,
+                        help='Control perturbation label')
     args = parser.parse_args()
     
     run_hyperparameter_search(
@@ -338,5 +360,9 @@ if __name__ == '__main__':
         n_trials=args.trials,
         max_epochs_per_trial=args.epochs,
         data_path=args.data_path,
+        use_mock_data=args.use_mock_data,
+        pert_col=args.pert_col,
+        control_col=args.control_col,
+        control_label=args.control_label,
         seed=args.seed,
     )

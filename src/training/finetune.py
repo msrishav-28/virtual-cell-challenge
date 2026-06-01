@@ -25,7 +25,13 @@ import argparse
 from src.models.foundation_adapter import FoundationModelAdapter
 from src.training.loss import CompositeLoss
 from src.data.mock_data import generate_mock_anndata
-from src.data.dataset import DeltaLearningDataset, create_dataloaders
+from src.data.contracts import (
+    DEFAULT_CONTROL_COL,
+    DEFAULT_CONTROL_LABEL,
+    DEFAULT_PERT_COL,
+    validate_anndata_contract,
+)
+from src.data.dataset import create_dataloaders
 from src.utils.seed import set_seed
 
 
@@ -118,7 +124,8 @@ def validate(model, loader, criterion, device):
 
 def run_phase(model, train_loader, val_loader, criterion, device,
               lr, epochs, phase_name, checkpoint_dir,
-              use_differential_lr=False, backbone_lr=None):
+              use_differential_lr=False, backbone_lr=None,
+              checkpoint_metadata=None):
     """Run one training phase with given LR and epochs."""
     print(f"\n{'='*60}")
     print(f"  {phase_name}")
@@ -169,14 +176,17 @@ def run_phase(model, train_loader, val_loader, criterion, device,
         if val_losses['total'] < best_val_loss:
             best_val_loss = val_losses['total']
             ckpt_path = os.path.join(checkpoint_dir, f'best_foundation.pt')
-            torch.save({
+            payload = {
                 'epoch': epoch,
                 'phase': phase_name,
                 'model_state_dict': model.state_dict(),
                 'val_loss': best_val_loss,
                 'backbone': model.backbone_name,
-            }, ckpt_path)
-            print(f"    ✓ Best model saved (val_loss={best_val_loss:.4f})")
+            }
+            if checkpoint_metadata:
+                payload.update(checkpoint_metadata)
+            torch.save(payload, ckpt_path)
+            print(f"    OK: Best model saved (val_loss={best_val_loss:.4f})")
     
     return best_val_loss, history
 
@@ -193,6 +203,16 @@ def main():
     parser.add_argument('--d_model', type=int, default=256)
     parser.add_argument('--seed', type=int, default=42)
     parser.add_argument('--data_path', type=str, default=None)
+    parser.add_argument('--use_mock_data', action='store_true',
+                        help="Explicitly opt into generated mock data for smoke tests")
+    parser.add_argument('--pert_col', type=str, default=DEFAULT_PERT_COL,
+                        help="obs column containing perturbation/target labels")
+    parser.add_argument('--control_col', type=str, default=DEFAULT_CONTROL_COL,
+                        help="Optional obs boolean control column for legacy data")
+    parser.add_argument('--control_label', type=str, default=DEFAULT_CONTROL_LABEL,
+                        help="Control perturbation label")
+    parser.add_argument('--preload_data', action='store_true',
+                        help="Load perturbed rows into memory; use only for tiny smoke data")
     parser.add_argument('--checkpoint_dir', type=str, default='checkpoints')
     parser.add_argument('--alpha', type=float, default=1.0)
     parser.add_argument('--beta', type=float, default=0.1)
@@ -209,12 +229,25 @@ def main():
     if args.data_path and os.path.exists(args.data_path):
         import anndata as ad
         adata = ad.read_h5ad(args.data_path)
-    else:
+    elif args.use_mock_data:
         print("Generating mock data...")
         adata = generate_mock_anndata(n_cells=800, n_genes=500, n_perturbations=15)
+    else:
+        raise ValueError("Provide --data_path or explicitly pass --use_mock_data for a smoke test")
+    validate_anndata_contract(
+        adata,
+        pert_col=args.pert_col,
+        control_col=args.control_col,
+        control_label=args.control_label,
+    )
     
-    train_loader, val_loader, train_ds = create_dataloaders(
-        adata, batch_size=args.batch_size, delta=True, val_split=0.2, seed=args.seed
+    train_loader, val_loader, train_ds, split = create_dataloaders(
+        adata, batch_size=args.batch_size, delta=True, val_split=0.2,
+        seed=args.seed, return_split=True,
+        pert_col=args.pert_col,
+        control_col=args.control_col,
+        control_label=args.control_label,
+        preload=args.preload_data,
     )
     
     n_genes = train_ds.n_genes
@@ -225,12 +258,30 @@ def main():
     model = FoundationModelAdapter.from_pretrained(
         backbone_type=args.backbone,
         n_genes=n_genes,
-        n_perturbations=n_perts,
+        n_perturbations=n_perts + 1,
         d_model=args.d_model,
         embeddings_path=args.embeddings_path,
         return_embeddings=True,
     )
     model = model.to(device)
+    checkpoint_metadata = {
+        'pert_to_id': train_ds.pert_to_id,
+        'gene_names': list(adata.var_names),
+        'feature_gene_names': list(adata.var_names),
+        'output_gene_names': list(adata.var_names),
+        'split': split.to_dict(),
+        'config': {
+            'model_type': 'foundation',
+            'backbone': args.backbone,
+            'n_genes': n_genes,
+            'n_perturbations': n_perts,
+            'model_n_perturbations': n_perts + 1,
+            'd_model': args.d_model,
+            'control_label': args.control_label,
+            'pert_col': args.pert_col,
+            'control_col': args.control_col,
+        },
+    }
     
     # Loss
     criterion = CompositeLoss(alpha=args.alpha, beta=args.beta, gamma=args.gamma)
@@ -255,6 +306,7 @@ def main():
             lr=args.lr, epochs=p1_epochs,
             phase_name="Phase 1: Head Only (Backbone Frozen)",
             checkpoint_dir=args.checkpoint_dir,
+            checkpoint_metadata=checkpoint_metadata,
         )
         all_history.extend(hist)
         
@@ -267,6 +319,7 @@ def main():
             checkpoint_dir=args.checkpoint_dir,
             use_differential_lr=True,
             backbone_lr=args.lr * 0.01,
+            checkpoint_metadata=checkpoint_metadata,
         )
         all_history.extend(hist)
         
@@ -279,6 +332,7 @@ def main():
             checkpoint_dir=args.checkpoint_dir,
             use_differential_lr=True,
             backbone_lr=args.lr * 0.001,
+            checkpoint_metadata=checkpoint_metadata,
         )
         all_history.extend(hist)
     else:
@@ -288,6 +342,7 @@ def main():
             lr=args.lr, epochs=total_epochs,
             phase_name="Training from Scratch",
             checkpoint_dir=args.checkpoint_dir,
+            checkpoint_metadata=checkpoint_metadata,
         )
         all_history.extend(hist)
     
