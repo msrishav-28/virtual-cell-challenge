@@ -30,6 +30,7 @@ from src.models.foundation_adapter import FoundationModelAdapter
 from src.models.hybrid import HybridPredictionModel, HybridModelBuilder
 from src.models.ensemble import NumpyEnsemble
 from src.models.baseline import PerturbationSpecificBaseline, LinearRegressionBaseline
+from src.models.pseudobulk_mlp import build_pseudobulk_mlp_from_checkpoint_config
 from src.data.contracts import (
     DEFAULT_CONTROL_COL,
     DEFAULT_CONTROL_LABEL,
@@ -79,6 +80,10 @@ def load_required_checkpoint(checkpoint_path, device):
         raise SubmissionContractError(
             "This submission path requires checkpoint gene_names and output_gene_names to match"
         )
+    if config.get("model_type") == "pseudobulk_mlp":
+        for key in ["cell_type_to_id", "batch_to_id", "held_out_targets", "pseudobulk_manifest"]:
+            if key not in ckpt:
+                raise SubmissionContractError(f"Pseudobulk checkpoint missing required metadata: {key}")
     return ckpt
 
 
@@ -156,6 +161,8 @@ def load_model(model_type, checkpoint, n_genes, n_perts,
             edge_index=edge_index,
             device=device,
         )
+    elif model_type == 'pseudobulk_mlp':
+        model = build_pseudobulk_mlp_from_checkpoint_config(config)
     else:
         raise ValueError(f"Unknown model type: {model_type}")
     
@@ -171,7 +178,11 @@ def load_model(model_type, checkpoint, n_genes, n_perts,
 
 def predict_with_model(model, control_mean, test_perts, pert_to_id,
                         n_cells_per_pert, device, noise_std=0.05, rng=None,
-                        n_model_perturbations=None):
+                        n_model_perturbations=None,
+                        cell_type_to_id=None,
+                        batch_to_id=None,
+                        default_cell_type_id=None,
+                        default_batch_id=None):
     """Generate predictions from a neural model with population noise."""
     if rng is None:
         rng = np.random.default_rng(0)
@@ -195,8 +206,23 @@ def predict_with_model(model, control_mean, test_perts, pert_to_id,
             pert_batch = torch.tensor([pert_id] * n_cells,
                                        dtype=torch.long).to(device)
             
-            output = model(control_batch, pert_batch)
+            is_pseudobulk_mlp = (
+                getattr(model, "config", None) is not None
+                and getattr(model.config, "n_cell_types", None)
+            )
+            if is_pseudobulk_mlp:
+                cell_unknown = len(cell_type_to_id or {})
+                batch_unknown = len(batch_to_id or {})
+                cell_id = cell_unknown if default_cell_type_id is None else int(default_cell_type_id)
+                batch_context_id = batch_unknown if default_batch_id is None else int(default_batch_id)
+                cell_batch = torch.tensor([cell_id] * n_cells, dtype=torch.long).to(device)
+                batch_batch = torch.tensor([batch_context_id] * n_cells, dtype=torch.long).to(device)
+                output = model(control_batch, pert_batch, cell_batch, batch_batch)
+            else:
+                output = model(control_batch, pert_batch)
             pred = output[0] if isinstance(output, tuple) else output
+            if is_pseudobulk_mlp:
+                pred = control_batch + pred
             pred = pred.cpu().numpy()
             
             # Add noise for cell population diversity
@@ -378,7 +404,7 @@ def validate_submission(adata_sub, expected_gene_names=None, expected_cell_count
 def main():
     parser = argparse.ArgumentParser(description="VCC Submission Generator")
     parser.add_argument('--model', type=str, default=None,
-                        choices=['transformer', 'gnn', 'foundation', 'hybrid', 'ensemble'])
+                        choices=['transformer', 'gnn', 'foundation', 'hybrid', 'ensemble', 'pseudobulk_mlp'])
     parser.add_argument('--checkpoint', type=str, required=True)
     parser.add_argument('--data_path', type=str, required=True,
                         help="Training/control data .h5ad for control mean and schema validation")
@@ -398,7 +424,7 @@ def main():
     parser.add_argument('--n_cells', type=int, default=100)
     parser.add_argument('--n_control', type=int, default=500,
                         help="Number of control cells to include")
-    parser.add_argument('--noise_std', type=float, default=0.05,
+    parser.add_argument('--noise_std', type=float, default=0.0,
                         help="Noise std for prediction diversity")
     parser.add_argument('--test_perts_path', type=str, required=True,
                         help='Path to text file with one test perturbation name per line')
@@ -514,6 +540,8 @@ def main():
     print(f"Predicting {len(test_perts)} test perturbations from {args.test_perts_path}")
 
     pert_to_id = ckpt['pert_to_id']
+    cell_type_to_id = ckpt.get('cell_type_to_id', {})
+    batch_to_id = ckpt.get('batch_to_id', {})
     n_perts = model_n_perturbations_from_checkpoint(ckpt)
     n_genes = len(gene_names)
     model_type = args.model or ckpt['config']['model_type']
@@ -546,6 +574,8 @@ def main():
             model, control_mean, test_perts, pert_to_id, 
             n_cells_per_pert, device, noise_std=args.noise_std, rng=rng,
             n_model_perturbations=n_perts,
+            cell_type_to_id=cell_type_to_id,
+            batch_to_id=batch_to_id,
         )
         model_preds[base_type] = neural_preds
         
@@ -580,6 +610,8 @@ def main():
             model, control_mean, test_perts, pert_to_id,
             n_cells_per_pert, device, noise_std=args.noise_std, rng=rng,
             n_model_perturbations=n_perts,
+            cell_type_to_id=cell_type_to_id,
+            batch_to_id=batch_to_id,
         )
     
     # Build submission (now includes control cells)
@@ -609,19 +641,21 @@ def main():
     # Save: try cell_eval .vcc format first, fall back to .h5ad
     output_path = args.output
     try:
-        from cell_eval import prep
+        import cell_eval
+
+        prep = getattr(cell_eval, "prep")
         vcc_path = output_path.replace('.h5ad', '.vcc')
         prep.generate_submission(adata_sub, vcc_path)
         print(f"\n[cell_eval] Generated .vcc submission: {vcc_path}")
         output_path = vcc_path
-    except ImportError:
+    except (ImportError, AttributeError):
         if not args.allow_h5ad_fallback:
             raise SubmissionContractError(
-                "cell_eval is required to prepare .vcc submissions. "
+                "cell_eval submission prep is required to prepare .vcc submissions. "
                 "Pass --allow_h5ad_fallback only for local debugging."
             )
         adata_sub.write_h5ad(output_path)
-        print(f"\n[Fallback] cell_eval not installed, saved as .h5ad")
+        print(f"\n[Fallback] cell_eval submission prep unavailable, saved as .h5ad")
     except Exception as e:
         if not args.allow_h5ad_fallback:
             raise SubmissionContractError(f"cell_eval submission prep failed: {e}") from e

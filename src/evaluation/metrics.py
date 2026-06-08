@@ -222,7 +222,12 @@ def compute_overall_score(des: float, pds: float, mae: float,
 def _to_plain_result(value):
     """Convert common Cell-Eval result containers to JSON-friendly objects."""
     if hasattr(value, "to_dict"):
-        return value.to_dict(orient="records") if hasattr(value, "columns") else value.to_dict()
+        try:
+            return value.to_dict(orient="records") if hasattr(value, "columns") else value.to_dict()
+        except TypeError:
+            if hasattr(value, "to_dicts"):
+                return value.to_dicts()
+            return value.to_dict()
     if isinstance(value, dict):
         return {k: _to_plain_result(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -276,6 +281,7 @@ def evaluate_perturbations_cell_eval(
     control_label: str = DEFAULT_CONTROL_LABEL,
     num_threads: int = 1,
     profile: str = "vcc",
+    outdir: str = "results/cell_eval_outdir",
 ) -> Dict:
     """
     Evaluate with Arc's Cell-Eval package.
@@ -313,6 +319,7 @@ def evaluate_perturbations_cell_eval(
         "control_pert": control_label,
         "pert_col": pert_col,
         "num_threads": num_threads,
+        "outdir": outdir,
     }
     if profile:
         evaluator_kwargs["profile"] = profile
@@ -454,7 +461,8 @@ def evaluate_perturbations(predictions_dict: Dict[str, np.ndarray],
                            pert_col: str = DEFAULT_PERT_COL,
                            control_label: str = DEFAULT_CONTROL_LABEL,
                            num_threads: int = 1,
-                           profile: str = "vcc") -> Dict:
+                           profile: str = "vcc",
+                           outdir: str = "results/cell_eval_outdir") -> Dict:
     """
     Evaluate perturbation predictions.
 
@@ -476,6 +484,7 @@ def evaluate_perturbations(predictions_dict: Dict[str, np.ndarray],
                 control_label=control_label,
                 num_threads=num_threads,
                 profile=profile,
+                outdir=outdir,
             )
             if save_path:
                 os.makedirs(os.path.dirname(save_path) or ".", exist_ok=True)

@@ -15,6 +15,12 @@ _EXPORTS = {
     "NumpyEnsemble": ("src.models.ensemble", "NumpyEnsemble"),
     "HybridPredictionModel": ("src.models.hybrid", "HybridPredictionModel"),
     "HybridModelBuilder": ("src.models.hybrid", "HybridModelBuilder"),
+    "PseudobulkMLPConfig": ("src.models.pseudobulk_mlp", "PseudobulkMLPConfig"),
+    "PseudobulkResidualMLP": ("src.models.pseudobulk_mlp", "PseudobulkResidualMLP"),
+    "build_pseudobulk_mlp_from_checkpoint_config": (
+        "src.models.pseudobulk_mlp",
+        "build_pseudobulk_mlp_from_checkpoint_config",
+    ),
 }
 
 __all__ = sorted(_EXPORTS)

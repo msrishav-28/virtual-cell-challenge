@@ -50,6 +50,10 @@ CLI_HELP_TARGETS = [
     ["scripts/run_full_pipeline.py", "--help"],
     ["scripts/inspect_competition_pack.py", "--help"],
     ["scripts/write_run_manifest.py", "--help"],
+    ["scripts/evaluate_vcc_predictions.py", "--help"],
+    ["scripts/run_official_baseline.py", "--help"],
+    ["scripts/smoke_gpu.py", "--help"],
+    ["scripts/train_pseudobulk_mlp.py", "--help"],
 ]
 
 
